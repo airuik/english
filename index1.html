@@ -1,50 +1,176 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <title>M3U8地址解析工具</title>
-    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
-    <style>
-        body{padding:20px;font-family:system-ui;}
-        #urlInput{width:70%;padding:8px;font-size:16px;}
-        button{padding:8px 16px;font-size:16px;cursor:pointer;}
-        #result{margin-top:20px;white-space:pre-wrap;word-break:break-all;}
-    </style>
+<meta charset="UTF-8">
+<title>HLS 分段解密转 MP4</title>
+<script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
+<style>
+*{box-sizing:border-box}
+body{font-family:system-ui; padding:16px; background:#111; color:#fff;}
+input,button{padding:8px; font-size:14px;}
+#log{white-space:pre-wrap; background:#222; padding:10px; min-height:220px; margin:8px 0;}
+#range{width:220px}
+</style>
 </head>
 <body>
-    <h3>输入M3U8链接，解析分片地址</h3>
-    <input type="text" id="urlInput" placeholder="粘贴m3u8地址">
-    <button onclick="parseM3u8()">解析</button>
-    <div id="result"></div>
+<h3>HLS 分段选择、解密、转 MP4</h3>
+<div>
+  <p>m3u8 地址：<br>
+  <input id="m3u8Url" style="width:85%;" placeholder="粘贴 m3u8 链接">
+  <button id="parseBtn">解析清单</button>
+  </p>
+  <p>选择分片范围：从第 <input id="range" value="0-3"> 片（0 开始）</p>
+  <button id="dlMp4" disabled>下载选中分片 → MP4</button>
+  <button id="dlRawTs" disabled>下载选中分片 → 合并 TS</button>
+</div>
+<div id="log"></div>
 
 <script>
-async function parseM3u8(){
-    const url = document.getElementById('urlInput').value.trim();
-    const resultDom = document.getElementById('result');
-    if(!url){
-        resultDom.innerText = "请输入m3u8链接";
-        return;
-    }
-    resultDom.innerText = "正在加载...";
-    try{
-        // 请求m3u8原始文本
-        const resp = await fetch(url);
-        const text = await resp.text();
-        resultDom.innerText = "==== M3U8原始内容 ====\n" + text;
+const logDom = document.getElementById('log');
+const m3u8Input = document.getElementById('m3u8Url');
+const parseBtn = document.getElementById('parseBtn');
+const dlMp4 = document.getElementById('dlMp4');
+const dlRawTs = document.getElementById('dlRawTs');
+const rangeInput = document.getElementById('range');
 
-        // 提取所有ts分片行
-        const lines = text.split('\n');
-        const tsList = lines.filter(line=>line.trim().endsWith('.ts'));
-        if(tsList.length>0){
-            resultDom.innerText += "\n\n==== 提取到的TS分片地址 ====\n";
-            tsList.forEach(item=>{
-                resultDom.innerText += item + "\n";
-            })
-        }
-    }catch(err){
-        resultDom.innerText = `请求失败：${err.message}\n大概率是跨域CORS限制，浏览器禁止读取该m3u8内容`;
-    }
+let segList = [];
+let globalKeyInfo = null;
+
+function log(text){
+  logDom.textContent += text + '\n';
+  logDom.scrollTop = logDom.scrollHeight;
 }
+function hexToUint8(hexStr){
+  const buf = new Uint8Array(16);
+  for(let i=0;i<16;i++){
+    buf[i] = parseInt(hexStr.slice(i*2, i*2+2), 16);
+  }
+  return buf;
+}
+function downloadBlob(blob, name){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 800);
+}
+
+async function fetchBinary(url){
+  const res = await fetch(url);
+  if(!res.ok) throw new Error(`请求失败 ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function parseM3u8(){
+  log('开始解析 m3u8...');
+  const url = m3u8Input.value.trim();
+  const resp = await fetch(url);
+  const text = await resp.text();
+  const baseUrl = new URL(url, location.href);
+  segList = [];
+  globalKeyInfo = null;
+
+  const lines = text.split(/\r?\n/);
+  for(const line of lines){
+    if(line.startsWith('#EXT-X-KEY:')){
+      const mMethod = line.match(/METHOD=([^,]+)/);
+      const mUri = line.match(/URI="?([^",]+)"?/);
+      const mIv = line.match(/IV=0x([0-9A-Fa-f]+)/);
+      globalKeyInfo = {
+        method: mMethod?.[1],
+        uri: mUri ? new URL(mUri[1], baseUrl).href : null,
+        iv: mIv ? hexToUint8(mIv[1].padStart(32,'0').slice(-32)) : null
+      };
+      continue;
+    }
+    if(line.startsWith('#') || line.trim()==='') continue;
+    segList.push(new URL(line, baseUrl).href);
+  }
+  log(`解析完成，总分片：${segList.length}`);
+  dlMp4.disabled = false;
+  dlRawTs.disabled = false;
+}
+
+function getSelectedSegments(){
+  const range = rangeInput.value.trim().split('-').map(Number);
+  const start = Math.max(0, range[0]);
+  const end = Math.min(segList.length - 1, range[1]);
+  if(start > end) throw new Error('分片范围无效');
+  return segList.slice(start, end + 1);
+}
+
+async function getAesKey(){
+  if(!globalKeyInfo || globalKeyInfo.method !== 'AES-128' || !globalKeyInfo.uri) return null;
+  const rawKey = await fetchBinary(globalKeyInfo.uri);
+  if(rawKey.byteLength !== 16) throw new Error('密钥不是 16 字节');
+  return crypto.subtle.importKey('raw', rawKey, {name:'AES-CBC'}, false, ['decrypt']);
+}
+
+async function decryptTs(encBuf, aesKey){
+  if(!aesKey) return encBuf;
+  const iv = globalKeyInfo.iv;
+  const dec = await crypto.subtle.decrypt({name:'AES-CBC', iv}, aesKey, encBuf);
+  return new Uint8Array(dec);
+}
+
+async function downloadAsMp4(){
+  const selected = getSelectedSegments();
+  log(`准备下载分片：${selected.length} 个`);
+  const aesKey = await getAesKey();
+  const transmuxer = new muxjs.mp4.Transmuxer({
+    baseMediaDecodeTime: 0,
+    keepOriginalTimestamps: false
+  });
+  let initSeg = null;
+  const mediaParts = [];
+
+  transmuxer.on('data', seg=>{
+    if(seg.type === 'initSegment') initSeg = seg.data;
+    else mediaParts.push(seg.data);
+  });
+
+  try{
+    for(let i=0;i<selected.length;i++){
+      log(`正在下载并解密 ${i+1}/${selected.length}`);
+      const enc = await fetchBinary(selected[i]);
+      const dec = await decryptTs(enc, aesKey);
+      transmuxer.push(dec);
+    }
+    transmuxer.flush();
+    if(!initSeg) throw new Error('没有获取到 initSegment');
+    const full = new Blob([initSeg, ...mediaParts], {type:'video/mp4'});
+    downloadBlob(full, 'part.mp4');
+    log('✅ MP4 下载完成');
+  }catch(e){
+    log('❌ 失败：' + e.message);
+  }finally{
+    transmuxer.dispose();
+  }
+}
+
+async function downloadAsRawTs(){
+  const selected = getSelectedSegments();
+  log(`准备下载分片：${selected.length} 个`);
+  const aesKey = await getAesKey();
+  const bufs = [];
+  try{
+    for(let i=0;i<selected.length;i++){
+      log(`下载解密 TS ${i+1}/${selected.length}`);
+      const enc = await fetchBinary(selected[i]);
+      const dec = await decryptTs(enc, aesKey);
+      bufs.push(dec);
+    }
+    const blob = new Blob(bufs, {type:'video/mp2t'});
+    downloadBlob(blob, 'part.ts');
+    log('✅ 合并 TS 下载完成');
+  }catch(e){
+    log('❌ 失败：' + e.message);
+  }
+}
+
+parseBtn.onclick = parseM3u8;
+dlMp4.onclick = downloadAsMp4;
+dlRawTs.onclick = downloadAsRawTs;
 </script>
 </body>
 </html>
