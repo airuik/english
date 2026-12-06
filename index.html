@@ -3,8 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>M3U8 工具｜在线播放 + 顺序解密下载</title>
+<title>M3U8 工具｜在线播放 + 顺序解密 + mux.js 转封装</title>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
 <style>
 * {
   box-sizing: border-box;
@@ -42,12 +43,12 @@ body {
 }
 #urlInput {
   flex: 1;
-  min-width: 220px;
+min-width: 220px;
   padding: 10px 12px;
   font-size: 14px;
   border: 1px solid #d1d5db;
   border-radius: 8px;
-outline: none;
+  outline: none;
   transition: border 0.2s;
 }
 #urlInput:focus { border-color: #2563eb; }
@@ -84,12 +85,22 @@ button:disabled {
 input[type="number"] {
   width: 84px;
   padding: 9px 10px;
-border: 1px solid #d1d5db;
+  border: 1px solid #d1d5db;
   border-radius: 8px;
   font-size: 14px;
   outline: none;
 }
 input[type="number"]:focus { border-color: #2563eb; }
+.opt-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 14px;
+  color: #444;
+  flex-wrap: wrap;
+}
+.opt-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 #keyInfo {
   background: #e8f4fd;
   padding: 14px;
@@ -118,20 +129,23 @@ video {
   display: block;
 }
 @media (max-width: 640px) {
-  .input-row { flex-direction: column; align-items: stretch; }
+.input-row { flex-direction: column; align-items: stretch; }
   .range-row { justify-content: flex-start; }
   button { width: 100%; }
 }
 </style>
 </head>
 <body>
-<div class="title">001M3U8 工具｜在线播放 + 顺序解密下载</div>
+<div class="title">002M3U8 工具｜在线播放 + 顺序解密 + mux.js 转封装</div>
 
 <div class="card">
   <div class="input-row">
     <input id="urlInput" placeholder="粘贴 m3u8 地址（可省略 https://）">
     <button id="parseBtn">解析M3U8</button>
-<button id="playBtn">在线播放</button>
+    <button id="playBtn">在线播放</button>
+  </div>
+  <div class="opt-row">
+    <label><input type="checkbox" id="transmuxToggle" checked> 转封装为 MP4（修复起播跳时间）</label>
   </div>
 </div>
 
@@ -151,7 +165,6 @@ video {
     <button id="downloadAllBtn" disabled>下载全部</button>
   </div>
 </div>
-
 <div class="card">
   <div id="progress">等待任务...</div>
 </div>
@@ -171,13 +184,14 @@ const endSnInput = document.getElementById('endSn');
 const keyInfoDom = document.getElementById('keyInfo');
 const progressDom = document.getElementById('progress');
 const video = document.getElementById('video');
+const transmuxToggle = document.getElementById('transmuxToggle');
 
 let m3u8Data = null;
 let isDownloading = false;
 let hls = null;
 
 const cryptoAvailable = window.crypto && window.crypto.subtle && window.isSecureContext;
-
+const muxAvailable = !!(window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer);
 /* ---------- URL 协议补全 ---------- */
 function normalizeUrl(raw) {
   let u = (raw || '').trim();
@@ -187,26 +201,26 @@ function normalizeUrl(raw) {
   return 'https://' + u;
 }
 
-/* ---------- IV 处理：严格 32 位 hex -> 16 字节 ---------- */
+/* ---------- IV：严格 32 位 hex -> 16 字节 ---------- */
 function normalizeIv(raw) {
-  let hex = String(raw)
+  const hex = String(raw)
     .replace(/^["']|["']$/g, '')
     .replace(/^0x/i, '')
     .trim();
 
   if (!/^[0-9a-fA-F]{32}$/.test(hex)) {
-    throw new Error('IV 必须是 32 位十六进制字符（16 字节），实际为 ' + hex.length + ' 位：' + hex);
+    throw new Error('IV 必须是 32 位十六进制（16 字节），实际 ' + hex.length + ' 位：' + hex);
   }
   const out = new Uint8Array(16);
   for (let i = 0; i < 16; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
-return out;
+  return out;
 }
 
 function ivToHex(iv) {
   return '0x' + Array.from(iv).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-/* 仅当清单完全没写 IV 时才用 SN 兜底（HLS 规范默认行为） */
+/* 清单未声明 IV 时的规范兜底：用 media sequence 生成 */
 function snToIv(sn) {
   const iv = new Uint8Array(16);
   let v = BigInt(sn);
@@ -220,10 +234,10 @@ function parseM3u8(text, baseUrl) {
 
   const result = {
     encrypted: false,
-    fragments: [],          // 只存 { sn, url }
+    fragments: [],                                  // 只有 { sn, url }
     mediaSequence: 0,
-    key: { method: 'NONE', uri: '', iv: null }, // 全局唯一 KEY/IV
-    keyDeclCount: 0,        // EXT-X-KEY 出现次数（>1 说明清单中途换过，属异常）
+    key: { method: 'NONE', uri: '', iv: null },      // 全局唯一 KEY/IV
+    keyDeclCount: 0,
     ivDeclCount: 0
   };
 
@@ -235,23 +249,21 @@ function parseM3u8(text, baseUrl) {
 
     if (line.startsWith('#EXT-X-KEY:')) {
       result.keyDeclCount++;
-
       const method = ((line.match(/METHOD=([^,]+)/i) || [])[1] || 'NONE').trim().toUpperCase();
-if (method === 'NONE') {
+
+      if (method === 'NONE') {
         result.key = { method: 'NONE', uri: '', iv: null };
       } else {
         const uriMatch = line.match(/URI="([^"]*)"/i) || line.match(/URI=([^,"]+)/i);
-        // 兼容 IV=0x... 与 IV="0x..." 两种写法
         const ivMatch = line.match(/IV=(?:"?)0x([0-9a-fA-F]+)(?:"?)/i)
                      || line.match(/IV="?([0-9a-fA-F]{32})"?/i);
 
         const uri = uriMatch ? new URL(uriMatch[1], baseUrl).href : '';
-        let iv = null;
+let iv = null;
         if (ivMatch) {
           iv = normalizeIv(ivMatch[1]);
           result.ivDeclCount++;
         }
-
         result.key = { method, uri, iv };
         result.encrypted = true;
       }
@@ -263,10 +275,7 @@ if (method === 'NONE') {
       i++;
       if (i < lines.length && !lines[i].startsWith('#')) {
         if (!sawMediaSeq && result.fragments.length === 0) sn = 0;
-result.fragments.push({
-          sn,
-          url: new URL(lines[i], baseUrl).href
-        });
+        result.fragments.push({ sn, url: new URL(lines[i], baseUrl).href });
         sn++;
       }
     }
@@ -275,7 +284,7 @@ result.fragments.push({
   return result;
 }
 
-/* ---------- 网络请求 ---------- */
+/* ---------- 网络 / 下载 ---------- */
 async function fetchBytes(url) {
   const r = await fetch(url, { cache: 'no-store' });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -284,13 +293,18 @@ async function fetchBytes(url) {
 
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
+const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 60000);
+}
+
+function isFmp4(url) {
+  const p = (url || '').split('?')[0].toLowerCase();
+  return p.endsWith('.m4s') || p.endsWith('.mp4') || p.endsWith('.m4a') || p.endsWith('.m4v');
 }
 
 /* ---------- 在线播放 ---------- */
@@ -305,7 +319,7 @@ playBtn.onclick = () => {
   if (Hls.isSupported()) {
     hls = new Hls();
     hls.loadSource(m3u8Url);
-hls.attachMedia(video);
+    hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       video.play();
       progressDom.innerText = '✅ 在线播放已加载';
@@ -314,7 +328,7 @@ hls.attachMedia(video);
       progressDom.innerText = '❌ 播放异常：' + data.details;
     });
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    video.src = m3u8Url;
+video.src = m3u8Url;
     video.play();
     progressDom.innerText = '✅ Safari 原生播放 m3u8';
   }
@@ -339,7 +353,7 @@ parseBtn.onclick = async () => {
     m3u8Data = parseM3u8(await resp.text(), m3u8Url);
 
     if (!m3u8Data.fragments.length) {
-throw new Error('未解析到分片，可能是 master 播放列表');
+      throw new Error('未解析到分片，可能是 master 播放列表');
     }
 
     const frags = m3u8Data.fragments;
@@ -351,8 +365,7 @@ throw new Error('未解析到分片，可能是 master 播放列表');
     if (m3u8Data.encrypted) {
       info += `\n加密方式：${key.method}`;
       info += `\n密钥地址（全局复用）：${key.uri || '缺失'}`;
-      info += `\nIV（全局复用）：${key.iv ? ivToHex(key.iv) : '清单未声明，按 SN 生成'}`;
-      info += `\n首段 SN：${frags[0].sn}，末段 SN：${frags[total - 1].sn}`;
+info += `\nIV（全局复用）：${key.iv ? ivToHex(key.iv) : '清单未声明，按 SN 生成'}`;
       if (m3u8Data.keyDeclCount > 1) {
         info += `\n⚠️ 清单出现 ${m3u8Data.keyDeclCount} 条 EXT-X-KEY，已取最后一条作为全局 KEY`;
       }
@@ -363,6 +376,9 @@ throw new Error('未解析到分片，可能是 master 播放列表');
       info += `\n加密方式：无（明文分片）`;
     }
 
+    info += `\n分片类型：${isFmp4(frags[0].url) ? 'fMP4' : 'MPEG-TS'}`;
+    info += `\n转封装能力：${muxAvailable ? 'mux.js 已就绪' : 'mux.js 未加载（只能原始拼接）'}`;
+
     keyInfoDom.innerText = info;
     progressDom.innerText = `解析完成，共 ${total} 个分片`;
 
@@ -371,20 +387,15 @@ throw new Error('未解析到分片，可能是 master 播放列表');
     downloadAllBtn.disabled = false;
     downloadRangeBtn.disabled = false;
   } catch (err) {
-keyInfoDom.innerText = '❌ 解析失败：' + err.message;
+    keyInfoDom.innerText = '❌ 解析失败：' + err.message;
   }
 };
 
-/* ---------- 顺序下载解密（全局唯一 KEY / IV） ---------- */
+/* ---------- 下载主体 ---------- */
 async function downloadFragList(selectedFrags) {
   if (isDownloading || !selectedFrags || selectedFrags.length === 0) return;
-  if (!m3u8Data) return;
-
-  const key = m3u8Data.key;
-  const needDecrypt = m3u8Data.encrypted && key.method === 'AES-128';
-
-  if (needDecrypt && !cryptoAvailable) {
-    progressDom.innerText = '❌ 当前环境不支持原生加密 API\n请使用 HTTPS 或 localhost 打开本页面';
+  if (!cryptoAvailable) {
+progressDom.innerText = '❌ 当前环境不支持原生加密 API（需 HTTPS 或 localhost）';
     return;
   }
 
@@ -393,24 +404,54 @@ async function downloadFragList(selectedFrags) {
   downloadRangeBtn.disabled = true;
 
   const total = selectedFrags.length;
-  const bufs = [];
+  const key = m3u8Data.key;
+  const needDecrypt = m3u8Data.encrypted && key.method === 'AES-128';
+
+  // 转封装只在 TS 分片 + mux.js 可用 + 用户勾选时启用
+  const wantTransmux = transmuxToggle.checked && muxAvailable && !isFmp4(selectedFrags[0].url);
+
+  let transmuxer = null;
+  let initSegment = null;
+  const mediaChunks = [];
+  const rawChunks = [];
+  let transmuxFailed = false;
+
+  if (wantTransmux) {
+    try {
+      transmuxer = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false });
+      // 时间轴基准归零（不同版本可能没有该方法，加保护）
+      if (typeof transmuxer.setBaseMediaDecodeTime === 'function') {
+        transmuxer.setBaseMediaDecodeTime(0);
+      }
+      transmuxer.on('data', (segment) => {
+        if (!initSegment && segment.initSegment && segment.initSegment.byteLength) {
+          initSegment = segment.initSegment;
+}
+        if (segment.data && segment.data.byteLength) {
+          mediaChunks.push(segment.data);
+        }
+      });
+    } catch (e) {
+      transmuxFailed = true;
+      transmuxer = null;
+    }
+  }
 
   try {
-    // 密钥只取一次，全程复用
+    // 密钥只取一次
     let cryptoKey = null;
     if (needDecrypt) {
       if (!key.uri) throw new Error('清单缺少密钥地址 URI');
       progressDom.innerText = '🔑 正在获取全局密钥...';
       const kb = await fetchBytes(key.uri);
       if (kb.byteLength !== 16) throw new Error('密钥长度不是 16 字节');
-      cryptoKey = await crypto.subtle.importKey(
-        'raw', kb, { name: 'AES-CBC' }, false, ['decrypt']
-);
+      cryptoKey = await crypto.subtle.importKey('raw', kb, { name: 'AES-CBC' }, false, ['decrypt']);
     }
 
     for (let i = 0; i < total; i++) {
       const frag = selectedFrags[i];
-      progressDom.innerText = `📥 顺序下载 ${i + 1}/${total}，SN:${frag.sn}`;
+      const tag = transmuxer && !transmuxFailed ? '下载+转封装' : '下载';
+      progressDom.innerText = `📥 ${tag} ${i + 1}/${total}，SN:${frag.sn}`;
 
       const raw = await fetchBytes(frag.url);
       let data = raw;
@@ -418,25 +459,69 @@ async function downloadFragList(selectedFrags) {
       if (needDecrypt) {
         const iv = key.iv || snToIv(frag.sn);
         const dec = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, raw);
-        data = new Uint8Array(dec);
+data = new Uint8Array(dec);
       }
 
-      bufs.push(data);
+      if (transmuxer && !transmuxFailed) {
+        try {
+          transmuxer.push(data);
+        } catch (e) {
+          // 转封装失败：退化成原始拼接，避免整个任务失败
+          transmuxFailed = true;
+          progressDom.innerText = `⚠️ 第 ${i + 1} 段转封装失败，已回退为原始拼接\n${e.message}`;
+        }
+      } else {
+        rawChunks.push(data);
+      }
+
       await new Promise(r => setTimeout(r, 0));
     }
 
-    const firstUrl = selectedFrags[0].url.split('?')[0].toLowerCase();
-    const isTs = firstUrl.endsWith('.ts');
-    const type = isTs ? 'video/mp2t' : 'video/mp4';
-    const ext = isTs ? 'ts' : 'mp4';
     const firstSn = selectedFrags[0].sn;
     const lastSn = selectedFrags[total - 1].sn;
 
-    downloadBlob(new Blob(bufs, { type }), `video_sn${firstSn}_${lastSn}.${ext}`);
-    progressDom.innerText = `✅ 完成：${total} 段，已合并为 .${ext}`;
+    // 优先输出转封装结果
+    if (transmuxer && !transmuxFailed) {
+      try {
+        transmuxer.flush();
+      } catch (e) {
+        transmuxFailed = true;
+      }
+    }
+
+    if (!transmuxFailed && mediaChunks.length) {
+      const parts = initSegment ? [initSegment, ...mediaChunks] : mediaChunks;
+      const sizeMB = (parts.reduce((s, c) => s + c.byteLength, 0) / 1048576).toFixed(1);
+      downloadBlob(new Blob(parts, { type: 'video/mp4' }), `video_sn${firstSn}_${lastSn}.mp4`);
+      progressDom.innerText = `✅ 完成：${total} 段，已转封装为 MP4（约 ${sizeMB} MB）\n时间轴已从 0 开始，起播跳时间问题应已修复`;
+} else {
+      // 回退：原始 TS 拼接
+      if (transmuxFailed && rawChunks.length !== total) {
+        progressDom.innerText = '⚠️ 转封装中断，为保证完整，正在重新下载原始分片...';
+        rawChunks.length = 0;
+        for (let i = 0; i < total; i++) {
+          const frag = selectedFrags[i];
+          progressDom.innerText = `📥 重新下载 ${i + 1}/${total}，SN:${frag.sn}`;
+          const raw = await fetchBytes(frag.url);
+          let data = raw;
+          if (needDecrypt) {
+            const iv = key.iv || snToIv(frag.sn);
+            const dec = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, raw);
+            data = new Uint8Array(dec);
+          }
+          rawChunks.push(data);
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
+      downloadBlob(new Blob(rawChunks, { type: 'video/mp2t' }), `video_sn${firstSn}_${lastSn}.ts`);
+      progressDom.innerText = `✅ 完成：${total} 段，已原始拼接为 .ts\n（未转封装，起播可能仍会等待首个关键帧）`;
+    }
   } catch (e) {
     progressDom.innerText = '❌ 下载失败：' + e.message;
   } finally {
+    if (transmuxer && typeof transmuxer.dispose === 'function') {
+      try { transmuxer.dispose(); } catch (_) {}
+    }
     isDownloading = false;
     downloadAllBtn.disabled = false;
     downloadRangeBtn.disabled = false;
