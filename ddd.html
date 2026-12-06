@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HLS 分片体检 · 能否起播判定 · 导出 MP4</title>
+<script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0f1115;color:#e5e7eb;
+     padding:16px;max-width:1000px;margin:0 auto;line-height:1.6;font-size:14px}
+h1{font-size:18px;margin-bottom:14px;color:#fff;text-align:center}
+.card{background:#181b21;border-radius:10px;padding:14px;margin-bottom:12px;border:1px solid #23272f}
+input,button{padding:8px 11px;font-size:13px;border-radius:7px;border:1px solid #2f3540;
+  background:#12151b;color:#e5e7eb;font-family:inherit}
+input:focus{outline:none;border-color:#3b82f6}
+button{cursor:pointer;background:#2563eb;border:none;color:#fff;font-weight:500;white-space:nowrap}
+button:hover:not(:disabled){filter:brightness(1.1)}
+button:disabled{background:#2a2f38;color:#6b7280;cursor:not-allowed}
+button.gray{background:#3f4652}
+button.green{background:#059669}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row+.row{margin-top:9px}
+label.ck{display:flex;align-items:center;gap:6px;font-size:13px;color:#9ca3af;cursor:pointer}
+input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb}
+#range{width:110px}
+#log{white-space:pre-wrap;background:#0a0c10;border-left:3px solid #f59e0b;border-radius:8px;
+  padding:12px;min-height:260px;max-height:440px;overflow:auto;
+  font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;color:#b9c2cf}
+#table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px;
+  font-family:ui-monospace,Menlo,Consolas,monospace}
+#table th,#table td{border:1px solid #2a2f38;padding:5px 8px;text-align:left}
+#table th{background:#1f242c;color:#9ca3af;font-weight:500}
+#table tr.ok td:last-child{color:#6ee7b7}
+#table tr.bad td:last-child{color:#fca5a5}
+#table tr.base{background:#12261d}
+.tip{font-size:12px;color:#6b7280;margin-top:7px}
+</style>
+</head>
+<body>
+
+<h1>HLS 分片体检 · 能否起播判定 · 导出 MP4</h1>
+
+<div class="card">
+  <div class="row">
+    <input id="m3u8Url" style="flex:1;min-width:250px" placeholder="粘贴 m3u8 地址（媒体清单或 master 均可）">
+    <button id="parseBtn">解析清单</button>
+  </div>
+  <div class="row">
+    <span style="font-size:13px;color:#9ca3af">分片区间</span>
+    <input id="range" value="0-4" placeholder="0-4">
+    <button id="analyzeBtn" class="gray" disabled>体检分片</button>
+  </div>
+  <div class="row">
+    <label class="ck"><input type="checkbox" id="ckBacktrack" checked> 导出时自动回溯到可起播分片</label>
+    <button id="dlMp4" class="green" disabled>导出 MP4（转封装）</button>
+    <button id="dlTs" disabled>导出 TS（原始拼接）</button>
+  </div>
+  <div class="tip">
+    判定「可直接起播」需同时满足：合法 TS 包 + 含 IDR(5) + 含 SPS(7) + 含 PPS(8)，且首帧就是 IDR。<br>
+    有 IDR 不等于立刻出画面——PTS 起点偏移会导致延迟显示，那是另一类问题。
+  </div>
+</div>
+
+<div class="card">
+  <div id="tableWrap" style="overflow:auto"></div>
+  <div id="log">等待任务...</div>
+</div>
+
+<script>
+/* ===================== 基础 ===================== */
+const $ = id => document.getElementById(id);
+const m3u8El = $('m3u8Url'), rangeEl = $('range');
+const parseBtn = $('parseBtn'), analyzeBtn = $('analyzeBtn');
+const dlMp4 = $('dlMp4'), dlTs = $('dlTs');
+const ckBacktrack = $('ckBacktrack');
+const logEl = $('log'), tableWrap = $('tableWrap');
+
+let state = {
+  mediaUrl: '',
+  segs: [],
+  key: { method: 'NONE', uri: '', iv: null },
+  cache: new Map(),     // idx -> Uint8Array
+  metas: new Map(),     // idx -> meta
+  cryptoKey: null,
+  busy: false
+};
+
+const hasCrypto = !!(window.crypto && crypto.subtle && window.isSecureContext);
+const hasMux = !!(window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer);
+
+function log(m){ logEl.textContent += m + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+function resetLog(m){ logEl.textContent = m + '\n'; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function normalizeUrl(raw){
+  let u = (raw || '').trim();
+  if(!u) return '';
+if(/^https?:\/\//i.test(u)) return u;
+  if(u.startsWith('//')) return location.protocol + u;
+  return 'https://' + u;
+}
+function hexToUint8(hex){
+  hex = hex.replace(/^0x/i, '').padStart(32, '0').slice(-32);
+  if(!/^[0-9a-fA-F]{32}$/.test(hex)) throw new Error('IV 必须是 32 位 hex');
+  const out = new Uint8Array(16);
+  for(let i = 0; i < 16; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+function bytesToHex(b){ return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join(''); }
+function snToIv(sn){
+  const iv = new Uint8Array(16);
+  let v = BigInt(sn);
+  for(let i = 15; i >= 0 && v > 0n; i--){ iv[i] = Number(v & 0xffn); v >>= 8n; }
+  return iv;
+}
+function downloadBlob(blob, name){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 20000);
+}
+async function fetchBytes(url){
+  const res = await fetch(url, { cache: 'no-store' });
+if(!res.ok) throw new Error('HTTP ' + res.status + ' ← ' + url.slice(0, 70));
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/* ===================== TS 解析 ===================== */
+const PKT = 188;
+const NAL_NAMES = {
+  1: '非IDR图像', 5: 'IDR关键帧', 6: 'SEI', 7: 'SPS', 8: 'PPS', 9: 'AUD', 10: '结束', 12: '填充'
+};
+
+function findSync(buf){
+  const lim = Math.min(buf.length - PKT, PKT * 3);
+  for(let i = 0; i < lim; i++){
+    if(buf[i] === 0x47 && buf[i + PKT] === 0x47) return i;
+  }
+  return -1;
+}
+
+function readPts(b){
+  return ((b[0] >> 1) & 0x07) * 1073741824
+       + b[1] * 4194304
+       + (b[2] >> 1) * 32768
+       + b[3] * 128
+       + (b[4] >> 1);
+}
+
+function analyzeTs(buf){
+  const meta = {
+    validTS: false,
+    pmtPid: -1, videoPid: -1, audioPid: -1,
+    firstPts: null, firstDts: null,
+    hasIDR: false, hasSPS: false, hasPPS: false,
+    firstImageNal: null,
+    leadingKeyframe: false,
+    canStartPlay: false,
+    nalTypes: [],
+    sizeKB: 0
+  };
+
+  if(!buf || buf.length < PKT) return meta;
+meta.sizeKB = Math.round(buf.length / 1024);
+
+  const start = findSync(buf);
+  if(start < 0) return meta;
+  meta.validTS = true;
+
+  /* --- pass 1: PAT / PMT --- */
+  for(let off = start; off + PKT <= buf.length; off += PKT){
+    const p = buf.subarray(off, off + PKT);
+    if(p[0] !== 0x47) break;
+    const pid = ((p[1] & 0x1f) << 8) | p[2];
+    if(!(p[1] & 0x40)) continue;              // 只处理载荷单元起始
+    const afc = (p[3] >> 4) & 0x03;
+    if(afc === 2) continue;                   // 纯适配域，无载荷
+    let ps = 4;
+    if(afc === 3) ps = 5 + p[4];
+    if(ps >= PKT) continue;
+
+    if(pid === 0){
+      const sec = p.subarray(ps);
+      const s = sec.subarray(1 + sec[0]);
+      if(s[0] !== 0x00) continue;
+      const secLen = ((s[1] & 0x0f) << 8) | s[2];
+      const end = 3 + secLen - 4;
+      for(let i = 8; i + 4 <= end; i += 4){
+        const prog = (s[i] << 8) | s[i + 1];
+        if(prog === 0) continue;
+        meta.pmtPid = ((s[i + 2] & 0x1f) << 8) | s[i + 3];
+        break;
+      }
+    } else if(meta.pmtPid > 0 && pid === meta.pmtPid){
+const sec = p.subarray(ps);
+      const s = sec.subarray(1 + sec[0]);
+      if(s[0] !== 0x02) continue;
+      const secLen = ((s[1] & 0x0f) << 8) | s[2];
+      const progInfoLen = ((s[10] & 0x0f) << 8) | s[11];
+      let i = 12 + progInfoLen;
+      const end = 3 + secLen - 4;
+      while(i + 5 <= end){
+        const stype = s[i];
+        const epid = ((s[i + 1] & 0x1f) << 8) | s[i + 2];
+        const esLen = ((s[i + 3] & 0x0f) << 8) | s[i + 4];
+        if(meta.videoPid < 0 && (stype === 0x1b || stype === 0x24 || stype === 0x02 || stype === 0x01)){
+          meta.videoPid = epid;
+        } else if(meta.audioPid < 0 && (stype === 0x0f || stype === 0x03 || stype === 0x81 || stype === 0x87)){
+          meta.audioPid = epid;
+        }
+        i += 5 + esLen;
+      }
+    }
+  }
+
+  if(meta.videoPid < 0) return meta;
+
+  /* --- pass 2: 视频 ES --- */
+  const chunks = [];
+  let total = 0;
+
+  for(let off = start; off + PKT <= buf.length && total < 300 * 1024; off += PKT){
+    const p = buf.subarray(off, off + PKT);
+if(p[0] !== 0x47) break;
+    const pid = ((p[1] & 0x1f) << 8) | p[2];
+    if(pid !== meta.videoPid) continue;
+
+    const afc = (p[3] >> 4) & 0x03;
+    if(afc === 2) continue;
+    let ps = 4;
+    if(afc === 3) ps = 5 + p[4];
+    if(ps >= PKT) continue;
+
+    let payload = p.subarray(ps);
+
+    if(p[1] & 0x40){                          // PES 起始
+      if(!(payload[0] === 0 && payload[1] === 0 && payload[2] === 1)) continue;
+      const flags = payload[7] >> 6;
+      if(meta.firstPts === null && flags >= 2 && payload.length >= 14){
+        meta.firstPts = readPts(payload.subarray(9, 14));
+      }
+      if(meta.firstDts === null && flags === 3 && payload.length >= 19){
+        meta.firstDts = readPts(payload.subarray(14, 19));
+      }
+      payload = payload.subarray(9 + payload[8]);
+    }
+    if(payload.length){ chunks.push(payload); total += payload.length; }
+  }
+
+  /* --- 扫 NAL --- */
+  let esLen = 0;
+  for(const c of chunks) esLen += c.length;
+  const es = new Uint8Array(esLen);
+  let o = 0;
+for(const c of chunks){ es.set(c, o); o += c.length; }
+
+  let i = 0, count = 0;
+  while(i + 4 < es.length && count < 24){
+    let ns = -1;
+    if(es[i] === 0 && es[i + 1] === 0 && es[i + 2] === 1) ns = i + 3;
+    else if(es[i] === 0 && es[i + 1] === 0 && es[i + 2] === 0 && es[i + 3] === 1) ns = i + 4;
+
+    if(ns < 0){ i++; continue; }
+
+    const t = es[ns] & 0x1f;
+    meta.nalTypes.push(t);
+    count++;
+
+    if(t === 5) meta.hasIDR = true;
+    if(t === 7) meta.hasSPS = true;
+    if(t === 8) meta.hasPPS = true;
+
+    // 第一个“图像类”NAL 决定是不是关键帧起点
+    if(meta.firstImageNal === null && (t === 1 || t === 5)){
+      meta.firstImageNal = t;
+      meta.leadingKeyframe = (t === 5);
+    }
+    i = ns + 1;
+  }
+
+  // 判定能否直接起播
+  meta.canStartPlay = meta.validTS && meta.hasIDR && meta.hasSPS && meta.hasPPS && meta.leadingKeyframe;
+
+  return meta;
+}
+
+/* ===================== 清单解析 ===================== */
+async function resolveMediaPlaylist(url){
+  const text = await (await fetch(url, { cache: 'no-store' })).text();
+if(!text.includes('#EXT-X-STREAM-INF')) return { url, text };
+
+  log('检测到 master 清单，挑选码率最低的子清单...');
+  const base = new URL(url, location.href);
+  const lines = text.split(/\r?\n/);
+  let best = null, bestBw = Infinity;
+
+  for(let i = 0; i < lines.length; i++){
+    const line = lines[i].trim();
+    if(!line.startsWith('#EXT-X-STREAM-INF')) continue;
+    const m = line.match(/BANDWIDTH=(\d+)/);
+    const bw = m ? parseInt(m[1], 10) : Infinity;
+    let j = i + 1;
+    while(j < lines.length && (!lines[j].trim() || lines[j].trim().startsWith('#'))) j++;
+    if(j >= lines.length) continue;
+    const child = new URL(lines[j].trim(), base).href;
+    if(bw < bestBw){ bestBw = bw; best = child; }
+  }
+  if(!best) throw new Error('master 中未找到子清单');
+
+  log('子清单：' + best);
+  const childText = await (await fetch(best, { cache: 'no-store' })).text();
+  return { url: best, text: childText };
+}
+
+function parseMedia(text, baseUrl){
+  const lines = text.split(/\r?\n/);
+  const base = new URL(baseUrl, location.href);
+const segs = [];
+  let key = { method: 'NONE', uri: '', iv: null };
+  let sn = 0, sawSeq = false, targetDur = 0;
+
+  for(let i = 0; i < lines.length; i++){
+    const line = lines[i].trim();
+    if(!line) continue;
+
+    if(line.startsWith('#EXT-X-KEY:')){
+      const mm = line.match(/METHOD=([^,]+)/i);
+      const mu = line.match(/URI="([^"]*)"/i) || line.match(/URI=([^,"]+)/i);
+      const mi = line.match(/IV=(?:"?)0x([0-9a-fA-F]+)(?:"?)/i) || line.match(/IV="?([0-9a-fA-F]{32})"?/i);
+      const method = mm ? mm[1].toUpperCase() : 'NONE';
+      key = { method, uri: mu ? new URL(mu[1], base).href : '', iv: mi ? hexToUint8(mi[1]) : null };
+      continue;
+    }
+    if(line.startsWith('#EXT-X-MEDIA-SEQUENCE:')){
+      sn = parseInt(line.split(':')[1], 10) || 0;
+      sawSeq = true;
+      continue;
+    }
+    if(line.startsWith('#EXT-X-TARGETDURATION:')){
+      targetDur = parseFloat(line.split(':')[1]) || 0;
+      continue;
+    }
+    if(line.startsWith('#EXTINF:')){
+      let j = i + 1;
+      while(j < lines.length && (!lines[j].trim() || lines[j].trim().startsWith('#'))) j++;
+if(j < lines.length){
+        if(!sawSeq && segs.length === 0) sn = 0;
+        segs.push({ sn, url: new URL(lines[j].trim(), base).href });
+        sn++;
+        i = j - 1;
+      }
+      continue;
+    }
+  }
+  return { segs, key, targetDur };
+}
+
+/* ===================== 下载 / 解密 ===================== */
+async function ensureKey(){
+  if(state.cryptoKey) return state.cryptoKey;
+  const k = state.key;
+  if(k.method !== 'AES-128') return null;
+  if(!k.uri) throw new Error('清单缺少 KEY 地址');
+  log('🔑 拉取全局 KEY ...');
+  const raw = await fetchBytes(k.uri);
+  if(raw.byteLength !== 16){
+    throw new Error('KEY 长度 ' + raw.byteLength + ' 字节（应为 16），可能被鉴权拦成错误页');
+  }
+  state.cryptoKey = await crypto.subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['decrypt']);
+  return state.cryptoKey;
+}
+
+async function loadSeg(idx){
+  if(state.cache.has(idx)) return state.cache.get(idx);
+  const frag = state.segs[idx];
+  if(!frag) throw new Error('分片序号越界：' + idx);
+
+  const enc = await fetchBytes(frag.url);
+let data = enc;
+
+  if(state.key.method === 'AES-128'){
+    if(!hasCrypto) throw new Error('当前环境无 WebCrypto，请用 HTTPS 或 localhost');
+    const ck = await ensureKey();
+    const iv = state.key.iv || snToIv(frag.sn);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, enc);
+    data = new Uint8Array(plain);
+    if(data[0] !== 0x47){
+      throw new Error(`分片 #${idx} 解密后首字节 ${data[0].toString(16)} ≠ 0x47，KEY/IV 不匹配`);
+    }
+  }
+  state.cache.set(idx, data);
+  return data;
+}
+
+async function metaOf(idx){
+  if(state.metas.has(idx)) return state.metas.get(idx);
+  const data = await loadSeg(idx);
+  const meta = analyzeTs(data);
+  state.metas.set(idx, meta);
+  return meta;
+}
+
+/* ===================== 表格渲染 ===================== */
+function renderTable(rows, baseIdx){
+  if(!rows.length){ tableWrap.innerHTML = ''; return; }
+
+  let html = '<table id="table"><thead><tr>'
+    + '<th>分片</th><th>大小</th><th>视频PID</th><th>首PTS</th>'
+    + '<th>IDR</th><th>SPS</th><th>PPS</th><th>首帧</th><th>NAL序列</th><th>能否起播</th>'
++ '</tr></thead><tbody>';
+
+  for(const r of rows){
+    const cls = r.canStartPlay ? (r.i === baseIdx ? 'ok base' : 'ok') : 'bad';
+    const call = r.canStartPlay ? '✅ 可' : '❌ 否';
+    const nal = r.nalTypes.slice(0, 8).map(t => NAL_NAMES[t] ? t : t).join(',') || '-';
+    html += `<tr class="${cls}">`
+      + `<td>#${r.i}</td>`
+      + `<td>${r.sizeKB}KB</td>`
+      + `<td>${r.videoPid >= 0 ? r.videoPid : '-'}</td>`
+      + `<td>${r.firstPts !== null ? (r.firstPts / 90000).toFixed(3) + 's' : '-'}</td>`
+      + `<td>${r.hasIDR ? '✔' : '✘'}</td>`
+      + `<td>${r.hasSPS ? '✔' : '✘'}</td>`
+      + `<td>${r.hasPPS ? '✔' : '✘'}</td>`
+      + `<td>${r.firstImageNal !== null ? (r.firstImageNal === 5 ? 'IDR' : '普通') : '-'}</td>`
+      + `<td>${nal}</td>`
+      + `<td>${call}</td>`
+      + `</tr>`;
+  }
+  html += '</tbody></table>';
+  tableWrap.innerHTML = html;
+}
+
+/* ===================== 交互 ===================== */
+parseBtn.onclick = async () => {
+  const url = normalizeUrl(m3u8El.value);
+  if(!url) return alert('请先填入 m3u8 地址');
+m3u8El.value = url;
+
+  state.cache.clear(); state.metas.clear(); state.cryptoKey = null;
+  analyzeBtn.disabled = dlMp4.disabled = dlTs.disabled = true;
+  tableWrap.innerHTML = '';
+  resetLog('解析中...');
+
+  try{
+    const { url: mediaUrl, text } = await resolveMediaPlaylist(url);
+    const parsed = parseMedia(text, mediaUrl);
+    if(!parsed.segs.length) throw new Error('未解析到分片');
+
+    state.mediaUrl = mediaUrl;
+    state.segs = parsed.segs;
+    state.key = parsed.key;
+
+    log(`✅ 解析成功：${parsed.segs.length} 片，目标时长 ${parsed.targetDur || '-'}s`);
+    if(parsed.key.method === 'AES-128'){
+      log(`加密：AES-128，IV=${parsed.key.iv ? '0x' + bytesToHex(parsed.key.iv) : '未声明(按SN)'}`);
+    } else {
+      log('加密：无');
+    }
+    if(!hasCrypto) log('⚠️ 非安全上下文，解密不可用');
+    if(!hasMux) log('⚠️ mux.js 未加载，只能导出 TS');
+
+    rangeEl.value = `0-${Math.min(4, parsed.segs.length - 1)}`;
+    analyzeBtn.disabled = dlTs.disabled = false;
+    dlMp4.disabled = hasMux ? false : true;
+  }catch(e){
+    log('❌ 解析失败：' + e.message);
+}
+};
+
+function readRange(){
+  const m = rangeEl.value.trim().match(/^(\d+)\s*-\s*(\d+)$/);
+  if(!m) throw new Error('区间格式应为 0-4');
+  let s = parseInt(m[1], 10), e = parseInt(m[2], 10);
+  s = Math.max(0, Math.min(s, state.segs.length - 1));
+  e = Math.max(s, Math.min(e, state.segs.length - 1));
+  return { s, e };
+}
+
+analyzeBtn.onclick = async () => {
+  if(state.busy || !state.segs.length) return;
+  state.busy = true; analyzeBtn.disabled = dlMp4.disabled = dlTs.disabled = true;
+
+  try{
+    const { s, e } = readRange();
+    log(`—— 体检分片 #${s} ~ #${e} ——`);
+
+    const rows = [];
+    for(let i = s; i <= e; i++){
+      log(`🔍 解析 #${i} ...`);
+      const m = await metaOf(i);
+      rows.push({ i, ...m });
+
+      const pts = m.firstPts !== null ? (m.firstPts / 90000).toFixed(3) + 's' : '-';
+      log(`#${i}  PID=${m.videoPid}  PTS=${pts}  `
+        + `IDR=${m.hasIDR ? '有' : '无'}  SPS=${m.hasSPS ? '有' : '无'}  PPS=${m.hasPPS ? '有' : '无'}  `
+        + `首帧=${m.firstImageNal === 5 ? 'IDR' : (m.firstImageNal === 1 ? '普通帧' : '未知')}  `
++ `→ ${m.canStartPlay ? '✅ 可直接起播' : '❌ 不能直接起播'}`);
+      await sleep(0);
+    }
+
+    const firstOk = rows.find(r => r.canStartPlay);
+    renderTable(rows, firstOk ? firstOk.i : -1);
+
+    log('');
+    if(firstOk){
+      log(`✅ 可起播分片：${rows.filter(r => r.canStartPlay).map(r => '#' + r.i).join(', ')}`);
+      log(`建议导出起点：#${firstOk.i}`);
+    } else {
+      log('❌ 区间内没有任何分片能直接起播：可能缺 SPS/PPS，或首帧都不是关键帧');
+    }
+  }catch(err){
+    log('❌ 体检失败：' + err.message);
+  }finally{
+    state.busy = false;
+    analyzeBtn.disabled = dlTs.disabled = false;
+    dlMp4.disabled = hasMux ? false : true;
+  }
+};
+
+async function findStartIndex(startIdx){
+  if(!ckBacktrack.checked) return { index: startIdx, rewound: 0 };
+
+  let idx = startIdx;
+  const limit = 12;
+  while(idx >= 0 && startIdx - idx <= limit){
+    log(`🔍 检查 #${idx} 能否作为起点 ...`);
+    const m = await metaOf(idx);
+    if(m.canStartPlay){
+      log(`✅ #${idx} 满足起播条件`);
+      return { index: idx, rewound: startIdx - idx };
+    }
+    log(`⚠️ #${idx} 不满足（IDR=${m.hasIDR} SPS=${m.hasSPS} PPS=${m.hasPPS} 首帧=${m.firstImageNal}），往前回溯`);
+idx--;
+  }
+  log('⚠️ 回溯超限，退回原始起点');
+  return { index: startIdx, rewound: 0 };
+}
+
+dlMp4.onclick = async () => {
+  if(state.busy || !state.segs.length) return;
+  if(!hasMux) return alert('mux.js 未加载');
+
+  state.busy = true;
+  analyzeBtn.disabled = dlMp4.disabled = dlTs.disabled = true;
+
+  try{
+    const { s, e } = readRange();
+    const { index: startIdx, rewound } = await findStartIndex(s);
+    if(rewound > 0) log(`↩️ 起点：#${s} → #${startIdx}`);
+
+    const transmuxer = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false });
+    if(typeof transmuxer.setBaseMediaDecodeTime === 'function'){
+      transmuxer.setBaseMediaDecodeTime(0);
+    }
+
+    let initSegment = null;
+    const mediaChunks = [];
+    let events = 0;
+
+    transmuxer.on('data', seg => {
+      events++;
+      if(!initSegment && seg.initSegment && seg.initSegment.byteLength){
+        initSegment = seg.initSegment;
+      }
+      if(seg.data && seg.data.byteLength){
+        mediaChunks.push(seg.data);
+      }
+    });
+const total = e - startIdx + 1;
+    for(let i = startIdx; i <= e; i++){
+      log(`📥 转封装 ${i - startIdx + 1}/${total}  #${i}`);
+      const data = await loadSeg(i);
+      try{
+        transmuxer.push(data);
+      }catch(err){
+        throw new Error(`#${i} push 失败：${err.message}`);
+      }
+      await sleep(0);
+    }
+    transmuxer.flush();
+
+    log(`📊 data 事件 ${events} 次，媒体段 ${mediaChunks.length} 个`);
+    if(!initSegment) throw new Error('未产出 initSegment（可能不是标准 MPEG-TS）');
+    if(!mediaChunks.length) throw new Error('未产出媒体数据');
+
+    const parts = [initSegment, ...mediaChunks];
+    const size = parts.reduce((a, c) => a + c.byteLength, 0);
+    downloadBlob(new Blob(parts, { type: 'video/mp4' }), `video_${startIdx}-${e}.mp4`);
+    log(`✅ 导出完成：约 ${(size / 1048576).toFixed(2)} MB`);
+    if(typeof transmuxer.dispose === 'function') transmuxer.dispose();
+  }catch(err){
+    log('❌ 导出失败：' + err.message);
+  }finally{
+    state.busy = false;
+    analyzeBtn.disabled = dlTs.disabled = false;
+dlMp4.disabled = hasMux ? false : true;
+  }
+};
+
+dlTs.onclick = async () => {
+  if(state.busy || !state.segs.length) return;
+  state.busy = true;
+  analyzeBtn.disabled = dlMp4.disabled = dlTs.disabled = true;
+
+  try{
+    const { s, e } = readRange();
+    const { index: startIdx } = await findStartIndex(s);
+
+    const bufs = [];
+    for(let i = startIdx; i <= e; i++){
+      log(`📥 下载 ${i - startIdx + 1}/${e - startIdx + 1}  #${i}`);
+      bufs.push(await loadSeg(i));
+      await sleep(0);
+    }
+    const blob = new Blob(bufs, { type: 'video/mp2t' });
+    downloadBlob(blob, `video_${startIdx}-${e}.ts`);
+    log(`✅ TS 导出完成：约 ${(blob.size / 1048576).toFixed(2)} MB`);
+  }catch(err){
+    log('❌ 导出失败：' + err.message);
+  }finally{
+    state.busy = false;
+    analyzeBtn.disabled = dlTs.disabled = false;
+    dlMp4.disabled = hasMux ? false : true;
+  }
+};
+
+/* 初始化提示 */
+(function(){
+  const w = [];
+  if(!hasCrypto) w.push('⚠️ 非安全上下文：WebCrypto 不可用，AES 分片无法解密（需 HTTPS 或 localhost）');
+  if(!hasMux) w.push('⚠️ mux.js 未加载，MP4 导出不可用');
+  if(w.length) resetLog(w.join('\n'));
+})();
+</script>
+</body>
+</html>
