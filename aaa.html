@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>M3U8 工具｜在线播放 + 顺序解密 + PTS 归零 + 关键帧对齐 + mux.js 转封装</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{background:#f5f7fa;padding:16px;max-width:1000px;margin:0 auto;color:#222;line-height:1.55}
+.card{background:#fff;border-radius:12px;padding:18px;margin-bottom:14px;box-shadow:0 2px 8px rgba(0,0,0,.07)}
+.title{font-size:20px;font-weight:600;margin-bottom:16px;text-align:center;color:#1f2937}
+.input-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+#urlInput{flex:1;min-width:220px;padding:10px 12px;font-size:14px;border:1px solid #d1d5db;border-radius:8px;outline:none;transition:border .2s}
+#urlInput:focus{border-color:#2563eb}
+button{padding:10px 16px;border:none;border-radius:8px;cursor:pointer;font-size:14px;font-weight:500;transition:all .2s;white-space:nowrap}
+button:disabled{background:#d1d5db!important;color:#888!important;cursor:not-allowed}
+#parseBtn{background:#2563eb;color:#fff}
+#playBtn{background:#7c3aed;color:#fff}
+#downloadAllBtn,#downloadRangeBtn{background:#059669;color:#fff}
+#parseBtn:hover:not(:disabled){background:#1d4ed8}
+#playBtn:hover:not(:disabled){background:#6d28d9}
+#downloadAllBtn:hover:not(:disabled),#downloadRangeBtn:hover:not(:disabled){background:#047857}
+.range-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+.range-row span{font-size:14px;color:#444}
+input[type=number]{width:84px;padding:9px 10px;border:1px solid #d1d5db;border-radius:8px;font-size:14px;outline:none}
+input[type=number]:focus{border-color:#2563eb}
+.opt-row{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:14px;color:#444;flex-wrap:wrap}
+.opt-row label{display:flex;align-items:center;gap:6px;cursor:pointer}
+#keyInfo{background:#e8f4fd;padding:14px;border-left:4px solid #2196f3;border-radius:8px;white-space:pre-line;font-size:14px;color:#1e3a5f;word-break:break-all}
+#progress{background:#fff8e1;padding:14px;border-left:4px solid #ff9800;border-radius:8px;white-space:pre-line;min-height:64px;font-size:14px;color:#6b4800}
+.video-wrap{margin-top:10px}
+video{width:100%;border-radius:8px;background:#000;display:block}
+@media(max-width:640px){.input-row{flex-direction:column;align-items:stretch}.range-row{justify-content:flex-start}button{width:100%}}
+</style>
+</head>
+<body>
+<div class="title">M3U8 工具｜在线播放 + 顺序解密 + PTS 归零 + 关键帧对齐 + mux.js 转封装</div>
+
+<div class="card">
+  <div class="input-row">
+    <input id="urlInput" placeholder="粘贴 m3u8 地址（可省略 https://，可填主播放列表）">
+    <button id="parseBtn">解析M3U8</button>
+    <button id="playBtn">在线播放</button>
+  </div>
+  <div class="opt-row">
+    <label><input type="checkbox" id="transmuxToggle" checked> 转封装为 MP4（修复起播跳时间）</label>
+  </div>
+</div>
+
+<div class="card"><div id="keyInfo">等待解析 KEY / IV 信息...</div></div>
+
+<div class="card">
+  <div class="range-row">
+    <span>分片区间（序号从1开始）：</span>
+    <div>
+      <input id="startSn" type="number" min="1" placeholder="起始">
+      <span> ~ </span>
+      <input id="endSn" type="number" min="1" placeholder="结束">
+    </div>
+    <button id="downloadRangeBtn" disabled>下载区间</button>
+    <button id="downloadAllBtn" disabled>下载全部</button>
+  </div>
+</div>
+<div class="card"><div id="progress">等待任务...</div></div>
+
+<div class="card video-wrap"><video id="video" controls></video></div>
+
+<script>
+const urlInput = document.getElementById('urlInput');
+const parseBtn = document.getElementById('parseBtn');
+const playBtn = document.getElementById('playBtn');
+const downloadAllBtn = document.getElementById('downloadAllBtn');
+const downloadRangeBtn = document.getElementById('downloadRangeBtn');
+const startSnInput = document.getElementById('startSn');
+const endSnInput = document.getElementById('endSn');
+const keyInfoDom = document.getElementById('keyInfo');
+const progressDom = document.getElementById('progress');
+const video = document.getElementById('video');
+const transmuxToggle = document.getElementById('transmuxToggle');
+
+let m3u8Data = null;
+let isDownloading = false;
+let hls = null;
+const fragmentCache = new Map();
+
+const cryptoAvailable = window.crypto && window.crypto.subtle && window.isSecureContext;
+const muxAvailable = !!(window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer);
+
+/* ============ URL / IV / SN ============ */
+function normalizeUrl(raw) {
+  let u = (raw || '').trim();
+  if (!u) return '';
+  if (/^https?:\/\//i.test(u)) return u;
+  if (u.startsWith('//')) return 'https:' + u;
+  return 'https://' + u;
+}
+function normalizeIv(raw) {
+  const hex = String(raw).replace(/^["']|["']$/g, '').replace(/^0x/i, '').trim();
+  if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new Error('IV 必须是 32 位十六进制（16 字节），实际 ' + hex.length + ' 位：' + hex);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+function ivToHex(iv) { return '0x' + Array.from(iv).map(b => b.toString(16).padStart(2, '0')).join(''); }
+function snToIv(sn) {
+  const iv = new Uint8Array(16);
+  let v = BigInt(sn);
+  for (let i = 15; i >= 0 && v > 0n; i--) { iv[i] = Number(v & 0xffn); v >>= 8n; }
+  return iv;
+}
+
+/* ============ M3U8 解析 ============ */
+function parseM3u8(text, baseUrl) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const result = { encrypted: false, fragments: [], mediaSequence: 0, key: { method: 'NONE', uri: '', iv: null }, keyDeclCount: 0, ivDeclCount: 0 };
+  let sn = 0, sawMediaSeq = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('#EXT-X-KEY:')) {
+      result.keyDeclCount++;
+      const method = ((line.match(/METHOD=([^,]+)/i) || [])[1] || 'NONE').trim().toUpperCase();
+      if (method === 'NONE') { result.key = { method: 'NONE', uri: '', iv: null }; }
+      else {
+        const uriMatch = line.match(/URI="([^"]*)"/i) || line.match(/URI=([^,"]+)/i);
+        const ivMatch = line.match(/IV=(?:"?)0x([0-9a-fA-F]+)(?:"?)/i) || line.match(/IV="?([0-9a-fA-F]{32})"?/i);
+        const uri = uriMatch ? new URL(uriMatch[1], baseUrl).href : '';
+        let iv = null;
+        if (ivMatch) { iv = normalizeIv(ivMatch[1]); result.ivDeclCount++; }
+        result.key = { method, uri, iv };
+        result.encrypted = true;
+      }
+    } else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      result.mediaSequence = parseInt(line.split(':')[1], 10) || 0;
+      sn = result.mediaSequence; sawMediaSeq = true;
+    } else if (line.startsWith('#EXTINF:')) {
+      i++;
+      if (i < lines.length && !lines[i].startsWith('#')) {
+        if (!sawMediaSeq && result.fragments.length === 0) sn = 0;
+        result.fragments.push({ sn, url: new URL(lines[i], baseUrl).href });
+        sn++;
+      }
+    }
+  }
+  return result;
+}
+
+/* 自动识别 master playlist 并选最高码率子流 */
+async function resolveMediaPlaylist(url, onProgress) {
+  let currentUrl = url;
+  for (let depth = 0; depth < 5; depth++) {
+    onProgress(`正在请求 ${currentUrl}...`);
+    const resp = await fetch(currentUrl, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const text = await resp.text();
+    if (/#EXT-X-STREAM-INF:/i.test(text)) {
+      const variants = [];
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (line.startsWith('#EXT-X-STREAM-INF:')) {
+          const attrs = line.substring(18);
+          const bandwidth = parseInt((attrs.match(/BANDWIDTH=(\d+)/) || [])[1] || '0', 10);
+          const resolution = (attrs.match(/RESOLUTION=([0-9x]+)/) || [])[1] || '';
+          for (let j = i + 1; j < lines.length; j++) {
+            const next = lines[j].trim();
+            if (next && !next.startsWith('#')) {
+              variants.push({ bandwidth, resolution, url: new URL(next, currentUrl).href });
+              break;
+            }
+          }
+        }
+      }
+      if (!variants.length) throw new Error('master playlist 中未找到子流');
+      variants.sort((a, b) => b.bandwidth - a.bandwidth);
+      const best = variants[0];
+      onProgress(`检测到主播放列表，选码率 ${(best.bandwidth / 1000).toFixed(0)}kbps / 分辨率 ${best.resolution}`);
+      currentUrl = best.url;
+      continue;
+    }
+    return { url: currentUrl, text };
+  }
+  throw new Error('播放列表层级过深');
+}
+
+/* ============ 网络 / 下载 ============ */
+async function fetchBytes(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return new Uint8Array(await r.arrayBuffer());
+}
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.style.display = 'none';
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 60000);
+}
+function isFmp4(url) {
+  const p = (url || '').split('?')[0].toLowerCase();
+  return p.endsWith('.m4s') || p.endsWith('.mp4') || p.endsWith('.m4a') || p.endsWith('.m4v');
+}
+
+/* ============ 带缓存的分片下载解密 ============ */
+async function getFragData(frag, cryptoKey, key) {
+  if (fragmentCache.has(frag.url)) return fragmentCache.get(frag.url);
+  const raw = await fetchBytes(frag.url);
+  let data = raw;
+  if (cryptoKey) {
+    const iv = key.iv || snToIv(frag.sn);
+    const dec = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, raw);
+    data = new Uint8Array(dec);
+  }
+  fragmentCache.set(frag.url, data);
+  return data;
+}
+
+/* ============ TS PES PTS/DTS 重写 ============ */
+const PTS_MAX = 0x200000000; // 2^33
+
+function readPtsAt(data, p) {
+  return (((data[p] >> 1) & 0x07) * 0x40000000)
+       + ((((data[p+1] << 7) | (data[p+2] >> 1)) & 0x7FFF) * 0x8000)
+       + (((data[p+3] << 7) | (data[p+4] >> 1)) & 0x7FFF);
+}
+function writePtsAt(data, p, val) {
+  let v = ((val % PTS_MAX) + PTS_MAX) % PTS_MAX;
+  const top3 = Math.floor(v / 0x40000000) & 0x07;
+  const mid15 = Math.floor(v / 0x8000) & 0x7FFF;
+  const lo15 = v & 0x7FFF;
+  data[p]   = (data[p] & 0xF0) | (top3 << 1) | 0x01;
+  data[p+1] = (mid15 >> 7) & 0xFF;
+  data[p+2] = ((mid15 & 0x7F) << 1) | 0x01;
+  data[p+3] = (lo15 >> 7) & 0xFF;
+  data[p+4] = ((lo15 & 0x7F) << 1) | 0x01;
+}
+
+/* 把 TS 流内所有音视频 PES 的 PTS/DTS 减去 ptsOffset（原地修改） */
+function rewritePTS(data, ptsOffset) {
+  if (!ptsOffset) return;
+  for (let i = 0; i + 188 <= data.length; i += 188) {
+    if (data[i] !== 0x47) continue;
+    if (!(data[i+1] & 0x40)) continue; // 仅 PES 起始包
+    const afc = (data[i+3] >> 4) & 0x03;
+    if (afc === 2) continue;
+    let payloadOff = i + 4;
+    if (afc === 3) payloadOff += 1 + data[i+4];
+    if (payloadOff + 14 > i + 188) continue;
+    if (data[payloadOff] !== 0 || data[payloadOff+1] !== 0 || data[payloadOff+2] !== 1) continue;
+    const sid = data[payloadOff+3];
+    if (sid < 0xC0 || sid > 0xEF) continue;
+    const ptsDtsFlags = (data[payloadOff+7] >> 6) & 0x03;
+    if (ptsDtsFlags === 0) continue;
+    const p = payloadOff + 9;
+    if (p + 5 > i + 188) continue;
+    const oldPts = readPtsAt(data, p);
+    if (oldPts === 0) continue;
+    writePtsAt(data, p, oldPts - ptsOffset);
+    if (ptsDtsFlags === 3) {
+      const d = payloadOff + 14;
+      if (d + 5 <= i + 188) {
+        const oldDts = readPtsAt(data, d);
+        if (oldDts !== 0) writePtsAt(data, d, oldDts - ptsOffset);
+      }
+    }
+  }
+}
+
+/* ============ TS 分析（PID / 最小PTS / 首视频PES是否IDR） ============ */
+function checkNAL(data, start, end) {
+  // 返回 true=IDR, false=非IDR slice, null=未遇到slice
+  for (let i = start; i + 4 < end; i++) {
+    if (data[i] === 0 && data[i+1] === 0 && data[i+2] === 1) {
+      const t = data[i+3] & 0x1F;
+      if (t === 5) return true;
+      if (t === 1 || t === 2 || t === 3 || t === 4) return false;
+    }
+  }
+  return null;
+}
+
+function analyzeTS(data, prev) {
+  const info = {
+    videoPid: prev?.videoPid ?? -1,
+    audioPid: prev?.audioPid ?? -1,
+    pmtPid:   prev?.pmtPid   ?? -1,
+    firstPts: Infinity,
+    hasIDR: false,
+    hasIDRChecked: false,
+    isHEVC: false,
+    isSync: data.length >= 188 && data[0] === 0x47,
+  };
+  if (!info.isSync) { info.firstPts = 0; return info; }
+
+  // ---- 找 PMT PID ----
+  if (info.pmtPid === -1) {
+    outer1:
+    for (let i = 0; i + 188 <= data.length; i += 188) {
+      if (data[i] !== 0x47) continue;
+      const pid = ((data[i+1] & 0x1f) << 8) | data[i+2];
+      if (pid !== 0) continue;
+      if (!(data[i+1] & 0x40)) continue;
+      const afc = (data[i+3] >> 4) & 0x03;
+      if (afc === 2) continue;
+      let off = i + 4;
+      if (afc === 3) off += 1 + data[i+4];
+      if (off + 12 > i + 188) continue;
+      const pointer = data[off];
+      const s = off + 1 + pointer;
+      if (s + 8 > i + 188) continue;
+      if (data[s] !== 0x00) continue;
+      const sLen = ((data[s+1] & 0x0f) << 8) | data[s+2];
+      const sEnd = s + 3 + sLen;
+      for (let p = s + 8; p + 4 <= sEnd && p + 4 <= i + 188; p += 4) {
+        const prog = (data[p] << 8) | data[p+1];
+        const pPid = ((data[p+2] & 0x1f) << 8) | data[p+3];
+        if (prog !== 0) { info.pmtPid = pPid; break outer1; }
+      }
+    }
+  }
+
+  // ---- 从 PMT 读 video/audio PID ----
+  if (info.pmtPid !== -1 && info.videoPid === -1) {
+    outer2:
+    for (let i = 0; i + 188 <= data.length; i += 188) {
+      if (data[i] !== 0x47) continue;
+      const pid = ((data[i+1] & 0x1f) << 8) | data[i+2];
+      if (pid !== info.pmtPid) continue;
+      if (!(data[i+1] & 0x40)) continue;
+      const afc = (data[i+3] >> 4) & 0x03;
+      if (afc === 2) continue;
+      let off = i + 4;
+      if (afc === 3) off += 1 + data[i+4];
+      if (off + 12 > i + 188) continue;
+      const pointer = data[off];
+      const s = off + 1 + pointer;
+      if (s + 12 > i + 188) continue;
+      if (data[s] !== 0x02) continue;
+      const sLen = ((data[s+1] & 0x0f) << 8) | data[s+2];
+      const sEnd = s + 3 + sLen;
+      const progInfoLen = ((data[s+10] & 0x0f) << 8) | data[s+11];
+      let p = s + 12 + progInfoLen;
+      while (p + 5 <= sEnd && p + 5 <= i + 188) {
+        const st = data[p];
+        const esPid = ((data[p+1] & 0x1f) << 8) | data[p+2];
+        const esLen = ((data[p+3] & 0x0f) << 8) | data[p+4];
+        if (st === 0x1B) { info.videoPid = esPid; info.isHEVC = false; }
+        else if (st === 0x24) { info.videoPid = esPid; info.isHEVC = true; }
+        else if (st === 0x0F || st === 0x03 || st === 0x04) { if (info.audioPid === -1) info.audioPid = esPid; }
+        p += 5 + esLen;
+      }
+      break outer2;
+    }
+  }
+
+  const vPids = new Set(info.videoPid !== -1 ? [info.videoPid] : []);
+  const aPids = new Set(info.audioPid !== -1 ? [info.audioPid] : []);
+  let idrPending = 0;
+
+  // ---- 扫描 PES：最小 PTS + 首视频PES IDR ----
+  for (let i = 0; i + 188 <= data.length; i += 188) {
+    if (data[i] !== 0x47) continue;
+    const pid = ((data[i+1] & 0x1f) << 8) | data[i+2];
+    const pusi = (data[i+1] & 0x40) !== 0;
+    const afc = (data[i+3] >> 4) & 0x03;
+    if (afc === 2) continue;
+    let off = i + 4;
+    if (afc === 3) off += 1 + data[i+4];
+    if (off >= i + 188) continue;
+
+    // 未知 PID 用 stream_id 兜底识别
+    if (!vPids.has(pid) && !aPids.has(pid) && pusi) {
+      if (off + 4 <= i + 188 && data[off] === 0 && data[off+1] === 0 && data[off+2] === 1) {
+        const sid = data[off+3];
+        if (sid >= 0xE0 && sid <= 0xEF && info.videoPid === -1) { info.videoPid = pid; vPids.add(pid); }
+        else if (sid >= 0xC0 && sid <= 0xDF && info.audioPid === -1) { info.audioPid = pid; aPids.add(pid); }
+      }
+    }
+
+    const isV = vPids.has(pid);
+    const isA = aPids.has(pid);
+    if (!isV && !isA) continue;
+
+    if (pusi) {
+      if (off + 9 > i + 188) continue;
+      if (data[off] !== 0 || data[off+1] !== 0 || data[off+2] !== 1) continue;
+      const sid = data[off+3];
+      if (sid < 0xC0 || sid > 0xEF) continue;
+      const ptsDtsFlags = (data[off+7] >> 6) & 0x03;
+      if (ptsDtsFlags === 0) continue;
+      const p = off + 9;
+      if (p + 5 > i + 188) continue;
+      const pts = readPtsAt(data, p);
+      if (pts > 0 && pts < info.firstPts) info.firstPts = pts;
+
+      // 首视频 PES 判断 IDR
+      if (isV && !info.hasIDRChecked && !info.isHEVC) {
+        const nalStart = off + (ptsDtsFlags === 3 ? 14 : 9);
+        const r = checkNAL(data, nalStart, i + 188);
+        if (r === true)  { info.hasIDR = true;  info.hasIDRChecked = true; }
+        else if (r === false) { info.hasIDR = false; info.hasIDRChecked = true; }
+        else idrPending = 3; // 数据跨包，继续往后 3 个包
+      }
+    } else if (isV && !info.hasIDRChecked && !info.isHEVC && idrPending > 0) {
+      const r = checkNAL(data, off, i + 188);
+      if (r === true)  { info.hasIDR = true;  info.hasIDRChecked = true; idrPending = 0; }
+      else if (r === false) { info.hasIDR = false; info.hasIDRChecked = true; idrPending = 0; }
+      else if (--idrPending === 0) { info.hasIDRChecked = true; }
+    }
+  }
+
+  if (info.firstPts === Infinity) info.firstPts = 0;
+  return info;
+}
+
+/* ============ 在线播放 ============ */
+playBtn.onclick = () => {
+  const m3u8Url = normalizeUrl(urlInput.value);
+  if (!m3u8Url) return alert('请输入 m3u8 地址');
+  urlInput.value = m3u8Url;
+  progressDom.innerText = '正在加载在线播放...';
+  if (hls) { hls.destroy(); hls = null; }
+  if (Hls.isSupported()) {
+    hls = new Hls();
+    hls.loadSource(m3u8Url);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play(); progressDom.innerText = '✅ 在线播放已加载'; });
+    hls.on(Hls.Events.ERROR, (e, data) => { progressDom.innerText = '❌ 播放异常：' + data.details; });
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = m3u8Url; video.play(); progressDom.innerText = '✅ Safari 原生播放 m3u8';
+  }
+};
+
+/* ============ 解析按钮 ============ */
+parseBtn.onclick = async () => {
+  const rawUrl = normalizeUrl(urlInput.value);
+  if (!rawUrl) { keyInfoDom.innerText = '请输入 m3u8 地址'; return; }
+  urlInput.value = rawUrl;
+  m3u8Data = null;
+  downloadAllBtn.disabled = true;
+  downloadRangeBtn.disabled = true;
+  keyInfoDom.innerText = '正在解析播放列表...';
+  progressDom.innerText = '解析中...';
+
+  try {
+    const { url: mediaUrl, text } = await resolveMediaPlaylist(rawUrl, m => { keyInfoDom.innerText = m; });
+    m3u8Data = parseM3u8(text, mediaUrl);
+    if (!m3u8Data.fragments.length) throw new Error('未解析到分片');
+
+    const frags = m3u8Data.fragments;
+    const total = frags.length;
+    const key = m3u8Data.key;
+
+    let info = `✅ 解析成功\n清单地址：${mediaUrl}\n分片总数：${total}`;
+    if (m3u8Data.encrypted) {
+      info += `\n加密方式：${key.method}`;
+      info += `\n密钥地址（全局复用）：${key.uri || '缺失'}`;
+      info += `\nIV（全局复用）：${key.iv ? ivToHex(key.iv) : '清单未声明，按 SN 生成'}`;
+      if (m3u8Data.keyDeclCount > 1) info += `\n⚠️ 清单出现 ${m3u8Data.keyDeclCount} 条 EXT-X-KEY，已取最后一条`;
+      if (m3u8Data.ivDeclCount > 1) info += `\n⚠️ 清单出现 ${m3u8Data.ivDeclCount} 条 IV 声明，已取最后一条`;
+    } else {
+      info += `\n加密方式：无（明文分片）`;
+    }
+    info += `\n分片类型：${isFmp4(frags[0].url) ? 'fMP4' : 'MPEG-TS'}`;
+    info += `\n转封装能力：${muxAvailable ? 'mux.js 已就绪' : 'mux.js 未加载（只能原始拼接）'}`;
+    info += `\n时间轴处理：${muxAvailable ? '将自动 PTS 归零并检测起始 IDR 关键帧' : '无'}`;
+
+    keyInfoDom.innerText = info;
+    progressDom.innerText = `解析完成，共 ${total} 个分片`;
+    startSnInput.value = 1;
+    endSnInput.value = total;
+    downloadAllBtn.disabled = false;
+    downloadRangeBtn.disabled = false;
+  } catch (err) {
+    keyInfoDom.innerText = '❌ 解析失败：' + err.message;
+  }
+};
+
+/* ============ 下载主体（含 PTS 归零 + 关键帧对齐） ============ */
+async function downloadFragList(selectedFrags, enforceStartAtZero) {
+  if (isDownloading || !selectedFrags || selectedFrags.length === 0) return;
+  if (!cryptoAvailable) {
+    progressDom.innerText = '❌ 当前环境不支持原生加密 API（需 HTTPS 或 localhost）';
+    return;
+  }
+  isDownloading = true;
+  downloadAllBtn.disabled = true;
+  downloadRangeBtn.disabled = true;
+  fragmentCache.clear();
+
+  const total = selectedFrags.length;
+  const key = m3u8Data.key;
+  const needDecrypt = m3u8Data.encrypted && key.method === 'AES-128';
+  const firstFragIsFmp4 = isFmp4(selectedFrags[0].url);
+  const isTs = !firstFragIsFmp4;
+  const wantTransmux = transmuxToggle.checked && muxAvailable && isTs;
+
+  let transmuxer = null;
+  let initSegment = null;
+  const mediaChunks = [];
+  const rawChunks = [];
+  let transmuxFailed = false;
+
+  try {
+    // 1. 获取密钥
+    let cryptoKey = null;
+    if (needDecrypt) {
+      if (!key.uri) throw new Error('清单缺少密钥地址 URI');
+      progressDom.innerText = '🔑 正在获取全局密钥...';
+      const kb = await fetchBytes(key.uri);
+      if (kb.byteLength !== 16) throw new Error('密钥长度不是 16 字节');
+      cryptoKey = await crypto.subtle.importKey('raw', kb, { name: 'AES-CBC' }, false, ['decrypt']);
+    }
+
+    // 2. 检测起始关键帧并确定 basePts
+    let startIdx = 0;
+    let basePts = 0;
+    let tsInfo = null;
+
+    if (isTs) {
+      const maxCheck = enforceStartAtZero ? 1 : Math.min(total, 5);
+      let found = false;
+
+      for (let i = 0; i < maxCheck; i++) {
+        const frag = selectedFrags[i];
+        progressDom.innerText = `🔍 检测关键帧（${i + 1}/${maxCheck}），SN:${frag.sn}`;
+        const data = await getFragData(frag, cryptoKey, key);
+        const info = analyzeTS(data, i > 0 ? tsInfo : null);
+
+        if (i === 0) {
+          tsInfo = info;
+          basePts = info.firstPts;
+          if (info.hasIDR || info.isHEVC || enforceStartAtZero) { startIdx = 0; found = true; break; }
+        } else {
+          tsInfo = { ...tsInfo, ...info, firstPts: info.firstPts };
+          if (info.hasIDR || info.isHEVC) { startIdx = i; basePts = info.firstPts; found = true; break; }
+        }
+      }
+
+      if (!found) {
+        startIdx = 0;
+        basePts = tsInfo?.firstPts || 0;
+        progressDom.innerText = '⚠️ 前几个分片未检测到 IDR 关键帧，将从第一个分片开始（可能花屏/无法解码）';
+      } else if (startIdx > 0) {
+        progressDom.innerText = `⚠️ 起始分片无关键帧，已自动从 SN:${selectedFrags[startIdx].sn} 开始（跳过前 ${startIdx} 个）`;
+      } else if (basePts > 0) {
+        progressDom.innerText = `ℹ️ 检测到起始 PTS 偏移 ${(basePts / 90000).toFixed(2)} 秒，将自动归零`;
+      }
+    }
+
+    // 3. 初始化 transmuxer
+    if (wantTransmux) {
+      try {
+        transmuxer = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false, keepOriginalTimestamps: false });
+        if (typeof transmuxer.setBaseMediaDecodeTime === 'function') transmuxer.setBaseMediaDecodeTime(0);
+        transmuxer.on('data', (segment) => {
+          if (!initSegment && segment.initSegment && segment.initSegment.byteLength) initSegment = segment.initSegment;
+          if (segment.data && segment.data.byteLength) mediaChunks.push(segment.data);
+        });
+      } catch (e) {
+        transmuxFailed = true; transmuxer = null;
+      }
+    }
+
+    // 4. 逐片下载 / 解密 / 重写PTS / 转封装
+    const taskTotal = total - startIdx;
+    for (let i = startIdx; i < total; i++) {
+      const frag = selectedFrags[i];
+      const idx = i - startIdx + 1;
+      const tag = transmuxer && !transmuxFailed ? '下载+转封装' : '下载';
+      progressDom.innerText = `📥 ${tag} ${idx}/${taskTotal}，SN:${frag.sn}`;
+
+      let data = await getFragData(frag, cryptoKey, key);
+      if (isTs && basePts > 0) {
+        // 拷贝一份再改，避免污染缓存
+        data = new Uint8Array(data);
+        rewritePTS(data, basePts);
+      }
+
+      if (transmuxer && !transmuxFailed) {
+        try {
+          transmuxer.push(data);
+        } catch (e) {
+          transmuxFailed = true;
+          progressDom.innerText = `⚠️ 第 ${idx} 段转封装失败，已回退为原始拼接\n${e.message}`;
+        }
+      } else {
+        rawChunks.push(data);
+      }
+      await new Promise(r => setTimeout(r, 0));
+    }
+
+    // 5. flush
+    if (transmuxer && !transmuxFailed) {
+      try { transmuxer.flush(); } catch (e) { transmuxFailed = true; }
+    }
+
+    const firstSn = selectedFrags[startIdx].sn;
+    const lastSn  = selectedFrags[total - 1].sn;
+
+    if (!transmuxFailed && mediaChunks.length) {
+      const parts = initSegment ? [initSegment, ...mediaChunks] : mediaChunks;
+      const sizeMB = (parts.reduce((s, c) => s + c.byteLength, 0) / 1048576).toFixed(1);
+      downloadBlob(new Blob(parts, { type: 'video/mp4' }), `video_sn${firstSn}_${lastSn}.mp4`);
+      let msg = `✅ 完成：${taskTotal} 段，已转封装为 MP4（约 ${sizeMB} MB）`;
+      if (basePts > 0) msg += `\n时间轴已归零（原起始 PTS 偏移 ${(basePts / 90000).toFixed(2)} 秒已减去）`;
+      if (startIdx > 0) msg += `\n已跳过前 ${startIdx} 个无关键帧分片`;
+      progressDom.innerText = msg;
+    } else {
+      // 回退原始拼接：需重新下载（如转封装中途失败，rawChunks 不完整）
+      if (transmuxFailed && rawChunks.length !== taskTotal) {
+        rawChunks.length = 0;
+        for (let i = startIdx; i < total; i++) {
+          const frag = selectedFrags[i];
+          progressDom.innerText = `📥 重新下载 ${i - startIdx + 1}/${taskTotal}，SN:${frag.sn}`;
+          let data = await getFragData(frag, cryptoKey, key);
+          if (isTs && basePts > 0) { const c = new Uint8Array(data); rewritePTS(c, basePts); data = c; }
+          rawChunks.push(data);
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
+      downloadBlob(new Blob(rawChunks, { type: 'video/mp2t' }), `video_sn${firstSn}_${lastSn}.ts`);
+      progressDom.innerText = `✅ 完成：${taskTotal} 段，已原始拼接为 .ts\n（未转封装，起播可能仍会等待首个关键帧）`;
+    }
+  } catch (e) {
+    progressDom.innerText = '❌ 下载失败：' + e.message;
+  } finally {
+    if (transmuxer && typeof transmuxer.dispose === 'function') { try { transmuxer.dispose(); } catch (_) {} }
+    fragmentCache.clear();
+    isDownloading = false;
+    downloadAllBtn.disabled = false;
+    downloadRangeBtn.disabled = false;
+  }
+}
+
+downloadAllBtn.onclick = () => m3u8Data && downloadFragList(m3u8Data.fragments, true);
+
+downloadRangeBtn.onclick = () => {
+  if (!m3u8Data) return;
+  const total = m3u8Data.fragments.length;
+  let s = parseInt(startSnInput.value, 10) || 1;
+  let e = parseInt(endSnInput.value, 10) || total;
+  s = Math.min(Math.max(s, 1), total);
+  e = Math.min(Math.max(e, s), total);
+  // 若起点就是第 1 片（全流起点），强制不跳分片；否则允许自动对齐到最近关键帧
+  const enforceFromZero = s === 1;
+  downloadFragList(m3u8Data.fragments.slice(s - 1, e), enforceFromZero);
+};
+</script>
+</body>
+</html>
