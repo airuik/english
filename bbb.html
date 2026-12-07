@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HLS 导出工具｜参数集注入 + 无缝拼接 + 时长修正</title>
+<title>HLS 工具｜参数集注入 + 无缝拼接 + 时长修正【加速并发版】</title>
 <script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
 <style>
 * {
@@ -153,7 +153,7 @@ color: #6b4800;
 </style>
 </head>
 <body>
-<div class="title">HLS 工具｜参数集注入 + 无缝拼接 + 时长修正</div>
+<div class="title">HLS 工具｜参数集注入 + 无缝拼接 + 时长修正【加速并发版】</div>
 <div class="card">
   <div class="input-row">
     <input id="m3u8Url" placeholder="粘贴 m3u8 地址（可省略 https://）">
@@ -174,7 +174,7 @@ color: #6b4800;
   <div class="input-row" style="margin-top:12px;">
     <button id="dlMp4" disabled>导出 MP4</button>
   </div>
-  <div class="tip">解析后区间自动填为首尾，可手动改成中间片段；默认抽取 SPS/PPS 参数集、无缝重排并修正时长。</div>
+  <div class="tip">解析后区间自动填为首尾，可手动改成中间片段；默认抽取 SPS/PPS 参数集、无缝重排并修正时长；并发下载模式，大文件占用内存较高。</div>
 </div>
 <div class="card">
   <div id="keyInfo">等待解析清单...</div>
@@ -194,6 +194,10 @@ const ckInject = $('ckInject'), ckSeamless = $('ckSeamless'), ckFixDur = $('ckFi
 const logEl = $('log'), resultEl = $('result'), progressTextEl = $('progressText');
 const keyInfoDom = $('keyInfo'), barEl = $('bar');
 const PKT = 188, MOD33 = 8589934592;
+
+// 并发下载配置，源站容易429报错就降低到3‑4
+const CONCURRENCY = 5;
+
 let state = {
   segs: [], key: { method:'NONE', uri:'', iv:null },
   metas: new Map(), cryptoKey: null,
@@ -210,10 +214,9 @@ function setResult(msg){
   resultEl.textContent = msg;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-/* 让出主线程并强制刷新布局：用宏任务 + 读取偏移量触发重绘，
-   避免 rAF 在后台 WebView/手机端被节流，导致进度攒到最后才显示。 */
+/* 优化：降低重绘调用频率，不再每一片都等待 */
 async function yieldPaint(){
-  await new Promise(r => setTimeout(r, 5));
+  await new Promise(r => setTimeout(r, 1));
   void barEl.offsetWidth;
   void progressTextEl.offsetHeight;
 }
@@ -478,7 +481,7 @@ const out = new Uint8Array(header.length + es.length);
     out[4] = (total >> 8) & 0xFF;
     out[5] = total & 0xFF;
   } else {
-    out[4] = 0; out[5] = 0;      // 视频 PES 允许 0 = 不定长
+    out[4] = 0; out[5] = 0;
   }
   return out;
 }
@@ -677,17 +680,16 @@ const ck = await ensureKey();
   return data;
 }
 async function metaOf(idx){
-  if(state.metas.has(idx)) return state.metas.get(idx);
-  const m = analyzeTs(await loadSeg(idx));
+  const data = await loadSeg(idx);
+  const m = analyzeTs(data);
   state.metas.set(idx, m);
-  return m;
+  return { data, m };
 }
 async function loadParamNals(){
   if(state.paramNals) return state.paramNals;
   for(let i=0;i<state.segs.length && i<40;i++){
-    const m = await metaOf(i);
+    const {data,m} = await metaOf(i);
     if(m.hasSPS && m.hasPPS){
-      const data = await loadSeg(i);
       const nals = extractParamNals(data, m);
       if(nals){
         state.paramIdx = i;
@@ -704,7 +706,7 @@ async function buildTimeline(list){
 const plan = [];
   let cursor = 0;
   for(const idx of list){
-    const m = await metaOf(idx);
+    const {m} = await metaOf(idx);
     const cands = [m.vDts, m.vPts, m.aPts].filter(v => v !== null && v !== undefined);
     const minT = cands.length ? Math.min(...cands) : 0;
     const segDur = state.segs[idx].dur || 5;
@@ -878,7 +880,6 @@ info += '\n加密方式：无（明文分片）';
     if(parsed.key.method === 'AES-128'){
       log('加密：AES-128，IV=' + (parsed.key.iv ? '0x' + bytesToHex(parsed.key.iv) : '按SN'));
     } else log('加密：无');
-    // 解析成功后自动填首尾，并允许手动改中间片段
     startSnEl.value = 0;
     endSnEl.value = parsed.segs.length - 1;
     startSnEl.disabled = false;
@@ -899,7 +900,6 @@ function readRange(){
   e = Math.max(s, Math.min(e, total - 1));
 return { s, e };
 }
-/* 联动：仅起始 +5 给结束；结束值已经更大时保留原值，不反向回填起始。 */
 function clampIdx(v){
   return Math.max(0, Math.min(v, state.segs.length - 1));
 }
@@ -909,10 +909,10 @@ startSnEl.addEventListener('input', () => {
   if(isNaN(s)) return;
   const proposed = clampIdx(s + 5);
   const oldEnd = parseInt(endSnEl.value, 10);
-  // 现有结束值已经比 proposed 大，就保留原值
   if(!isNaN(oldEnd) && oldEnd > proposed) return;
   endSnEl.value = proposed;
 });
+
 dlMp4.onclick = async () => {
   if(state.busy || !state.segs.length) return;
   if(!hasMux) return alert('mux.js 未加载');
@@ -923,6 +923,8 @@ dlMp4.onclick = async () => {
 
   const memChunks = [];
   let initSegment = null;
+  // 分片缓存，避免重复下载解密
+  const segCache = new Map();
 
   try{
     const { s, e } = readRange();
@@ -956,32 +958,67 @@ log('⚠️ 没找到 SPS/PPS，直接导出（起点可能解不出画面）');
     let downloadedBytes = 0;
     let cursor = 0;
     const plan = [];
+
+    // 并发下载池
+    const readyPromiseMap = new Map();
+    let poolIndex = 0;
+
+    async function fetchSegItem(idx){
+      if(segCache.has(idx)) return segCache.get(idx);
+      const data = await loadSeg(idx);
+      const m = analyzeTs(data);
+      const item = { data, m };
+      segCache.set(idx, item);
+      return item;
+    }
+
+    // 填充并发槽
+    function fillPool(){
+      while(poolIndex < list.length && readyPromiseMap.size < CONCURRENCY){
+        const idx = list[poolIndex];
+        const p = fetchSegItem(idx);
+        readyPromiseMap.set(idx, p);
+        poolIndex++;
+      }
+    }
+    fillPool();
+
     for(let k=0;k<totalSegs;k++){
       const idx = list[k];
       const pct = 15 + Math.round((k / totalSegs) * 65);
       setBar(pct);
-      progressTextEl.textContent = `正在下载 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
-await yieldPaint();
-      let data = await loadSeg(idx);
+      progressTextEl.textContent = `正在处理 #${idx}（${k+1}/${totalSegs}）`;
+
+      // 等待当前序号分片完成，保证顺序
+      const item = await readyPromiseMap.get(idx);
+      readyPromiseMap.delete(idx);
+      fillPool();
+
+      const { data, m } = item;
       downloadedBytes += data.byteLength;
-      const m = state.metas.get(idx) || await metaOf(idx);
-      // 边下载边算本片时间轴基准
+
       const cands = [m.vDts, m.vPts, m.aPts].filter(v => v !== null && v !== undefined);
       const minT = cands.length ? Math.min(...cands) : 0;
       const segDur = state.segs[idx].dur || 5;
       const base = minT - Math.round(cursor * 90000);
       plan.push({ idx, base, from: minT / 90000, to: cursor, dur: segDur });
       cursor += segDur;
+
       if(param && k === 0){
-        data = injectParamNals(data, m, param.sps, param.pps);
+        const injectedData = injectParamNals(data, m, param.sps, param.pps);
+        tf.push(rewriteTimestamps(injectedData, base));
         log('   ↳ 已注入 SPS/PPS 到关键帧前');
+      }else{
+        tf.push(rewriteTimestamps(data, base));
       }
-      data = rewriteTimestamps(data, base);
-      tf.push(data);
+
       setBar(15 + Math.round(((k+1) / totalSegs) * 65));
       progressTextEl.textContent = `已完成 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
-      await yieldPaint();
+
+      // 每3片刷新一次UI，减少sleep次数
+      if(k % 3 === 0) await yieldPaint();
     }
+
     log('🧩 无缝重排：');
     for(const p of plan){
       log('   #' + p.idx + ': ' + p.from.toFixed(3) + 's → ' + p.to.toFixed(3) + 's');
@@ -1023,6 +1060,7 @@ const size = parts.reduce((a,c)=>a+c.byteLength, 0);
     state.busy = false; dlMp4.disabled = false;
   }
 };
+
 (function(){
   const w = [];
   if(!hasCrypto) w.push('⚠️ 非安全上下文，WebCrypto 不可用（需 HTTPS 或 localhost）');
