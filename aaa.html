@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HLS 导出 · 无缝拼接 + 时长修正</title>
+<title>HLS 导出 · 参数集注入 · 无缝拼接</title>
 <script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -11,9 +11,9 @@ body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background
      padding:16px;max-width:1020px;margin:0 auto;line-height:1.6;font-size:14px}
 h1{font-size:18px;margin-bottom:14px;color:#fff;text-align:center}
 .card{background:#181b21;border-radius:10px;padding:14px;margin-bottom:12px;border:1px solid #23272f}
-input,button,select{padding:8px 11px;font-size:13px;border-radius:7px;border:1px solid #2f3540;
+input,button{padding:8px 11px;font-size:13px;border-radius:7px;border:1px solid #2f3540;
   background:#12151b;color:#e5e7eb;font-family:inherit}
-input:focus,select:focus{outline:none;border-color:#3b82f6}
+input:focus{outline:none;border-color:#3b82f6}
 button{cursor:pointer;background:#2563eb;border:none;color:#fff;font-weight:500;white-space:nowrap}
 button:hover:not(:disabled){filter:brightness(1.1)}
 button:disabled{background:#2a2f38;color:#6b7280;cursor:not-allowed}
@@ -24,7 +24,7 @@ label.ck{display:flex;align-items:center;gap:6px;font-size:13px;color:#9ca3af;cu
 input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb}
 #range{width:110px}
 #log{white-space:pre-wrap;background:#0a0c10;border-left:3px solid #f59e0b;border-radius:8px;
-  padding:12px;min-height:260px;max-height:430px;overflow:auto;
+  padding:12px;min-height:270px;max-height:440px;overflow:auto;
   font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;color:#b9c2cf}
 #result{font-size:13px;color:#6ee7b7;margin-top:8px;font-family:ui-monospace,Menlo,monospace}
 .tip{font-size:12px;color:#6b7280;margin-top:7px}
@@ -33,7 +33,7 @@ video{width:100%;border-radius:8px;background:#000;margin-top:10px;display:none}
 </head>
 <body>
 
-<h1>HLS 导出 · 无缝拼接 + 总时长修正</h1>
+<h1>HLS 导出 · 参数集注入 · 无缝拼接</h1>
 
 <div class="card">
   <div class="row">
@@ -43,15 +43,15 @@ video{width:100%;border-radius:8px;background:#000;margin-top:10px;display:none}
   <div class="row">
     <span style="font-size:13px;color:#9ca3af">分片区间</span>
     <input id="range" value="0-4" placeholder="0-4">
-    <label class="ck"><input type="checkbox" id="ckParam" checked> 补 SPS/PPS 分片</label>
-    <label class="ck"><input type="checkbox" id="ckSeamless" checked> 无缝重排时间轴（删空洞）</label>
-    <label class="ck"><input type="checkbox" id="ckFixDur" checked> 修正总时长</label>
+    <label class="ck"><input type="checkbox" id="ckInject" checked> 注入参数集（不下载内容）</label>
+    <label class="ck"><input type="checkbox" id="ckSeamless" checked> 无缝重排</label>
+    <label class="ck"><input type="checkbox" id="ckFixDur" checked> 修正时长</label>
   </div>
   <div class="row">
     <button id="dlMp4" class="green" disabled>导出 MP4</button>
   </div>
   <div class="tip">
-    无缝重排：每一片的起始时间戳归到「上一片结束时间」，中间的 PTS 跳变全部消掉，不会出现有长度没画面的空洞。
+    只从 SPS/PPS 所在分片抽取裸 NAL，注入到你选中起点第一片的关键帧前；该分片的画面、音频、时间戳都不进入输出文件。
   </div>
 </div>
 
@@ -66,7 +66,7 @@ video{width:100%;border-radius:8px;background:#000;margin-top:10px;display:none}
 const $ = id => document.getElementById(id);
 const m3u8El = $('m3u8Url'), rangeEl = $('range');
 const parseBtn = $('parseBtn'), dlMp4 = $('dlMp4');
-const ckParam = $('ckParam'), ckSeamless = $('ckSeamless'), ckFixDur = $('ckFixDur');
+const ckInject = $('ckInject'), ckSeamless = $('ckSeamless'), ckFixDur = $('ckFixDur');
 const logEl = $('log'), resultEl = $('result'), video = $('video');
 
 const PKT = 188, MOD33 = 8589934592;
@@ -74,7 +74,7 @@ const PKT = 188, MOD33 = 8589934592;
 let state = {
   segs: [], key: { method:'NONE', uri:'', iv:null },
   cache: new Map(), metas: new Map(), cryptoKey: null,
-  paramSegIdx: -1, busy: false
+  paramIdx: -1, paramNals: null, busy: false
 };
 
 const hasCrypto = !!(window.crypto && crypto.subtle && window.isSecureContext);
@@ -151,7 +151,6 @@ function writePts(buf, pos, pts){
 }
 const norm33 = v => ((v % MOD33) + MOD33) % MOD33;
 
-/* base 可以是负数：内部走 mod 33 位 */
 function rewriteTimestamps(buf, base){
   const out = new Uint8Array(buf);
   const bn = norm33(base);
@@ -260,7 +259,7 @@ let i = 12 + progInfoLen;
   if(m.videoPid < 0) return m;
 
   const chunks = []; let esBytes = 0;
-  for(let off = start; off + PKT <= buf.length && esBytes < 300*1024; off += PKT){
+  for(let off = start; off + PKT <= buf.length && esBytes < 400*1024; off += PKT){
     const p = buf.subarray(off, off + PKT);
     if(p[0] !== 0x47) break;
     const pid = ((p[1]&0x1f)<<8) | p[2];
@@ -294,8 +293,8 @@ if(p[1] & 0x40){
   let i = 0, cnt = 0;
   while(i+4 < es.length && cnt < 24){
     let ns = -1;
-    if(es[i]===0 && es[i+1]===0 && es[i+2]===1) ns = i+3;
-    else if(es[i]===0 && es[i+1]===0 && es[i+2]===0 && es[i+3]===1) ns = i+4;
+    if(es[i]===0 && es[i+1]===0 && es[i+2]===0 && es[i+3]===1) ns = i+4;
+    else if(es[i]===0 && es[i+1]===0 && es[i+2]===1) ns = i+3;
 if(ns < 0){ i++; continue; }
     const t = es[ns] & 0x1f;
     m.nalTypes.push(t); cnt++;
@@ -311,9 +310,213 @@ if(ns < 0){ i++; continue; }
   return m;
 }
 
+/* ===================== PES 收集 / 打包 ===================== */
+function collectPes(buf, targetPid, syncStart){
+  const groups = [];
+  let cur = null;
+  let off = syncStart >= 0 ? syncStart : 0;
+
+  while(off + PKT <= buf.length){
+    if(buf[off] !== 0x47){ off++; continue; }
+    const pid = ((buf[off+1]&0x1f)<<8) | buf[off+2];
+    const pusi = buf[off+1] & 0x40;
+    const afc = (buf[off+3] >> 4) & 0x03;
+
+    let pay = off + 4;
+    if(afc & 0x02) pay = off + 5 + buf[off+4];
+
+    if(pid === targetPid && (afc & 0x01) && pay < off + PKT){
+      const payload = buf.subarray(pay, off + PKT);
+      if(pusi){
+        if(cur) groups.push(cur);
+        cur = [payload];
+} else if(cur){
+        cur.push(payload);
+      }
+    }
+    off += PKT;
+  }
+  if(cur) groups.push(cur);
+
+  return groups.map(list => {
+    let len = 0;
+    for(const c of list) len += c.length;
+    const pes = new Uint8Array(len);
+    let o = 0;
+    for(const c of list){ pes.set(c, o); o += c.length; }
+    return pes;
+  });
+}
+
+function parsePes(pes){
+  if(!(pes[0]===0 && pes[1]===0 && pes[2]===1)) return null;
+  const headerLen = pes[8];
+  return {
+    header: pes.subarray(0, 9 + headerLen),
+    es: pes.subarray(9 + headerLen)
+  };
+}
+
+function rebuildPes(header, es){
+  const total = header.length - 6 + es.length;
+  const out = new Uint8Array(header.length + es.length);
+  out.set(header, 0);
+  out.set(es, header.length);
+  if(total > 0 && total <= 0xFFFF){
+    out[4] = (total >> 8) & 0xFF;
+    out[5] = total & 0xFF;
+  } else {
+    out[4] = 0; out[5] = 0;      // 视频 PES 允许 0 = 不定长
+  }
+  return out;
+}
+
+function packetize(pes, pid, startCC){
+  const packets = [];
+  let offset = 0;
+  let cc = startCC & 0x0F;
+let first = true;
+
+  while(offset < pes.length){
+    const remain = pes.length - offset;
+    const payloadLen = Math.min(184, remain);
+
+    let afc, afLen = 0;
+    if(payloadLen === 184) afc = 1;
+    else if(payloadLen === 183){ afc = 3; afLen = 0; }
+    else { afc = 3; afLen = 183 - payloadLen; }
+
+    const pkt = new Uint8Array(188);
+    pkt[0] = 0x47;
+    pkt[1] = (first ? 0x40 : 0x00) | ((pid >> 8) & 0x1F);
+    pkt[2] = pid & 0xFF;
+    pkt[3] = (afc << 4) | cc;
+
+    let pos = 4;
+    if(afc === 3){
+      pkt[pos++] = afLen;
+      if(afLen > 0){
+        pkt[pos++] = 0x00;                       // flags
+        for(let i = 1; i < afLen; i++) pkt[pos++] = 0xFF;   // stuffing
+      }
+    }
+
+    pkt.set(pes.subarray(offset, offset + payloadLen), pos);
+    if(pos + payloadLen < 188) pkt.fill(0xFF, pos + payloadLen);
+
+    packets.push(pkt);
+    offset += payloadLen;
+    cc = (cc + 1) & 0x0F;
+    first = false;
+  }
+  return packets;
+}
+
+/* ===================== NAL 提取 / 注入 ===================== */
+function splitNals(es){
+  const nals = [];
+  let i = 0, start = -1, startLen = 0;
+
+  while(i + 4 < es.length){
+    if(es[i]===0 && es[i+1]===0 && es[i+2]===0 && es[i+3]===1){
+      if(start >= 0) nals.push({ type: es[start+startLen] & 0x1f, data: es.subarray(start+startLen, i) });
+      start = i; startLen = 4; i += 4; continue;
+    }
+    if(es[i]===0 && es[i+1]===0 && es[i+2]===1){
+      if(start >= 0) nals.push({ type: es[start+startLen] & 0x1f, data: es.subarray(start+startLen, i) });
+      start = i; startLen = 3; i += 3; continue;
+    }
+    i++;
+  }
+  if(start >= 0) nals.push({ type: es[start+startLen] & 0x1f, data: es.subarray(start+startLen) });
+
+  return nals;
+}
+
+function buildEs(buf, meta){
+  const pesList = collectPes(buf, meta.videoPid, findSync(buf));
+  const parts = [];
+  let total = 0;
+  for(const pes of pesList){
+    const p = parsePes(pes);
+    if(!p) continue;
+    parts.push(p.es);
+    total += p.es.length;
+  }
+  const es = new Uint8Array(total);
+  let o = 0;
+  for(const part of parts){ es.set(part, o); o += part.length; }
+return es;
+}
+
+/* 从指定分片抽取 SPS / PPS 裸 NAL（不含起始码） */
+function extractParamNals(buf, meta){
+  const es = buildEs(buf, meta);
+  const nals = splitNals(es);
+  const sps = nals.find(n => n.type === 7);
+  const pps = nals.find(n => n.type === 8);
+  if(!sps || !pps) return null;
+  return { sps: sps.data, pps: pps.data };
+}
+
+/* 把 SPS/PPS 注入到该分片第一个视频 PES 的 ES 开头 */
+function injectParamNals(buf, meta, sps, pps){
+  const syncStart = findSync(buf);
+  const pesList = collectPes(buf, meta.videoPid, syncStart);
+  if(!pesList.length) return buf;
+
+  const first = parsePes(pesList[0]);
+  if(!first) return buf;
+
+  // 00 00 00 01 + SPS + 00 00 00 01 + PPS + 原 ES
+  const injectedLen = 4 + sps.length + 4 + pps.length + first.es.length;
+  const newEs = new Uint8Array(injectedLen);
+
+  let o = 0;
+  newEs.set([0,0,0,1], o); o += 4;
+  newEs.set(sps, o); o += sps.length;
+  newEs.set([0,0,0,1], o); o += 4;
+  newEs.set(pps, o); o += pps.length;
+  newEs.set(first.es, o);
+
+  // 重建第一帧 PES
+  const rebuiltFirst = rebuildPes(first.header, newEs);
+const outPes = [rebuiltFirst];
+
+  for(let i=1;i<pesList.length;i++) outPes.push(pesList[i]);
+
+  // 重新打包视频轨
+  const videoPackets = [];
+  let cc = 0;
+  for(const pes of outPes){
+    const pkts = packetize(pes, meta.videoPid, cc);
+    for(const p of pkts) videoPackets.push(p);
+    cc = (cc + pkts.length) & 0x0F;
+  }
+
+  // 保留所有非视频包（PAT/PMT/音频等）
+  const otherPackets = [];
+  let off = syncStart >= 0 ? syncStart : 0;
+  while(off + PKT <= buf.length){
+    if(buf[off] !== 0x47){ off++; continue; }
+    const pid = ((buf[off+1]&0x1f)<<8) | buf[off+2];
+    if(pid !== meta.videoPid){
+      otherPackets.push(buf.subarray(off, off + PKT));
+    }
+    off += PKT;
+  }
+
+  const totalLen = (otherPackets.length + videoPackets.length) * PKT;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for(const p of otherPackets){ out.set(p, pos); pos += PKT; }
+  for(const p of videoPackets){ out.set(p, pos); pos += PKT; }
+  return out;
+}
+
 /* ===================== 清单 ===================== */
 async function resolveMedia(url){
-  const text = await (await fetch(url, {cache:'no-store'})).text();
+const text = await (await fetch(url, {cache:'no-store'})).text();
   if(!text.includes('#EXT-X-STREAM-INF')) return { url, text };
   const base = new URL(url, location.href);
   const lines = text.split(/\r?\n/);
@@ -325,7 +528,7 @@ async function resolveMedia(url){
     const bw = mm ? parseInt(mm[1],10) : Infinity;
     let j = i+1;
     while(j < lines.length && (!lines[j].trim() || lines[j].trim().startsWith('#'))) j++;
-if(j >= lines.length) continue;
+    if(j >= lines.length) continue;
     if(bw < bwBest){ bwBest = bw; best = new URL(lines[j].trim(), base).href; }
   }
   if(!best) throw new Error('master 中没找到子清单');
@@ -338,7 +541,7 @@ function parseMedia(text, baseUrl){
   const lines = text.split(/\r?\n/);
   const segs = [];
   let key = { method:'NONE', uri:'', iv:null };
-  let sn = 0, sawSeq = false;
+let sn = 0, sawSeq = false;
 
   for(let i=0;i<lines.length;i++){
     const l = lines[i].trim();
@@ -350,7 +553,7 @@ function parseMedia(text, baseUrl){
       key = { method: mm ? mm[1].toUpperCase() : 'NONE',
               uri: mu ? new URL(mu[1], base).href : '',
               iv: mi ? hexToUint8(mi[1]) : null };
-continue;
+      continue;
     }
     if(l.startsWith('#EXT-X-MEDIA-SEQUENCE:')){
       sn = parseInt(l.split(':')[1],10) || 0; sawSeq = true; continue;
@@ -362,7 +565,7 @@ continue;
       if(j < lines.length){
         if(!sawSeq && segs.length === 0) sn = 0;
         segs.push({ sn, url: new URL(lines[j].trim(), base).href, dur: d });
-        sn++; i = j-1;
+sn++; i = j-1;
       }
     }
   }
@@ -378,7 +581,7 @@ async function ensureKey(){
   const raw = await fetchBytes(state.key.uri);
   if(raw.byteLength !== 16) throw new Error('KEY 长度 ' + raw.byteLength + ' 字节');
   state.cryptoKey = await crypto.subtle.importKey('raw', raw, {name:'AES-CBC'}, false, ['decrypt']);
-return state.cryptoKey;
+  return state.cryptoKey;
 }
 
 async function loadSeg(idx){
@@ -392,7 +595,7 @@ async function loadSeg(idx){
     const ck = await ensureKey();
     const iv = state.key.iv || snToIv(frag.sn);
     data = new Uint8Array(await crypto.subtle.decrypt({name:'AES-CBC', iv}, ck, enc));
-    if(data[0] !== 0x47) throw new Error(`#${idx} 解密后非 TS`);
+if(data[0] !== 0x47) throw new Error(`#${idx} 解密后非 TS`);
   }
   state.cache.set(idx, data);
   return data;
@@ -405,36 +608,45 @@ async function metaOf(idx){
   return m;
 }
 
-async function findParamSegment(){
-  if(state.paramSegIdx >= 0) return state.paramSegIdx;
-  for(let i=0;i<state.segs.length && i<30;i++){
+/* 找参数集分片 + 抽取裸 NAL，之后立刻释放缓存 */
+async function loadParamNals(){
+  if(state.paramNals) return state.paramNals;
+
+  for(let i=0;i<state.segs.length && i<40;i++){
     const m = await metaOf(i);
-    if(m.hasSPS && m.hasPPS){ state.paramSegIdx = i; log(`🔎 SPS/PPS 在 #${i}`); return i; }
-}
-  return -1;
+    if(m.hasSPS && m.hasPPS){
+      const data = await loadSeg(i);
+      const nals = extractParamNals(data, m);
+      if(nals){
+        state.paramIdx = i;
+        state.paramNals = nals;
+        // 释放这片缓存，避免后续误用
+        state.cache.delete(i);
+        log(`📌 从 #${i} 提取 SPS(${nals.sps.length}B) + PPS(${nals.pps.length}B)，该片画面不进入输出`);
+        return nals;
+      }
+    }
+  }
+  return null;
 }
 
 /* ===================== 无缝时间轴 ===================== */
 async function buildTimeline(list){
   const plan = [];
-  let cursor = 0;                       // 已拼接的秒数
-
+  let cursor = 0;
   for(const idx of list){
-    const m = await metaOf(idx);
+const m = await metaOf(idx);
     const cands = [m.vDts, m.vPts, m.aPts].filter(v => v !== null && v !== undefined);
     const minT = cands.length ? Math.min(...cands) : 0;
-    const segDur = state.segs[idx].dur || (minT ? 0 : 5);
-
-    // 把本片最早时间戳对齐到 cursor
+    const segDur = state.segs[idx].dur || 5;
     const base = minT - Math.round(cursor * 90000);
     plan.push({ idx, base, from: minT / 90000, to: cursor, dur: segDur });
-
     cursor += segDur;
   }
   return { plan, total: cursor };
 }
 
-/* ===================== 统计样本时长 ===================== */
+/* ===================== 样本时长统计 ===================== */
 function collectTrackDurations(mediaChunks){
   const acc = new Map();
   for(const chunk of mediaChunks){
@@ -444,13 +656,13 @@ function collectTrackDurations(mediaChunks){
 
     eachBox(chunk, moof.body, moof.end, traf => {
       if(traf.type !== 'traf') return;
-let trackId = 0, defDur = 0;
+      let trackId = 0, defDur = 0;
       const truns = [];
       eachBox(chunk, traf.body, traf.end, b => {
         if(b.type === 'tfhd'){
           const flags = u24(chunk, b.body + 1);
           let p = b.body + 4;
-          trackId = u32(chunk, p); p += 4;
+trackId = u32(chunk, p); p += 4;
           if(flags & 0x01) p += 8;
           if(flags & 0x02) p += 4;
           if(flags & 0x08){ defDur = u32(chunk, p); p += 4; }
@@ -472,17 +684,17 @@ let trackId = 0, defDur = 0;
         }
         const cur = acc.get(trackId) || { duration: 0 };
         cur.duration += sum;
-acc.set(trackId, cur);
+        acc.set(trackId, cur);
       }
     });
   }
   return acc;
 }
 
-/* ===================== 回写时长 ===================== */
+/* ===================== 回写 mp4 时长 ===================== */
 function patchMp4Duration(initSegment, trackDurations){
   const buf = new Uint8Array(initSegment);
-  let moov = null;
+let moov = null;
   eachBox(buf, 0, buf.length, b => { if(b.type === 'moov') moov = b; });
   if(!moov) return { buf, ok:false, reason:'没有 moov' };
 
@@ -501,7 +713,7 @@ function patchMp4Duration(initSegment, trackDurations){
           eachBox(buf, t.body, t.end, md => {
             if(md.type === 'mdhd'){
               timescale = buf[md.body] === 1 ? u32(buf, md.body + 20) : u32(buf, md.body + 12);
-}
+            }
           });
         }
       });
@@ -513,7 +725,7 @@ function patchMp4Duration(initSegment, trackDurations){
 
   let maxSec = 0;
   const perTrack = new Map();
-  for(const tr of tracks){
+for(const tr of tracks){
     const d = trackDurations.get(tr.trackId);
     const sec = d ? d.duration / tr.timescale : 0;
     perTrack.set(tr.trackId, sec);
@@ -534,7 +746,7 @@ function patchMp4Duration(initSegment, trackDurations){
         eachBox(buf, t.body, t.end, md => {
           if(md.type === 'mdhd'){
             if(buf[md.body] === 1) w64(buf, md.body + 24, ticks);
-else w32(buf, md.body + 16, ticks);
+            else w32(buf, md.body + 16, ticks);
           }
         });
       }
@@ -545,7 +757,7 @@ else w32(buf, md.body + 16, ticks);
   eachBox(buf, moov.body, moov.end, b => {
     if(b.type === 'mvhd'){
       if(buf[b.body] === 1) w64(buf, b.body + 24, movieTicks);
-      else w32(buf, b.body + 16, movieTicks);
+else w32(buf, b.body + 16, movieTicks);
     } else if(b.type === 'mvex'){
       eachBox(buf, b.body, b.end, md => {
         if(md.type === 'mehd'){
@@ -568,7 +780,7 @@ function probeDuration(blob){
     const done = d => { URL.revokeObjectURL(url); resolve(d); };
     v.onloadedmetadata = () => done(v.duration);
     v.onerror = () => done(NaN);
-v.src = url;
+    v.src = url;
     setTimeout(() => done(v.duration || NaN), 8000);
   });
 }
@@ -578,8 +790,8 @@ parseBtn.onclick = async () => {
   const url = normalizeUrl(m3u8El.value);
   if(!url) return alert('请先填入 m3u8 地址');
   m3u8El.value = url;
-
-  state.cache.clear(); state.metas.clear(); state.cryptoKey = null; state.paramSegIdx = -1;
+state.cache.clear(); state.metas.clear(); state.cryptoKey = null;
+  state.paramIdx = -1; state.paramNals = null;
   dlMp4.disabled = true;
   resetLog('解析中...');
   resultEl.textContent = '';
@@ -599,7 +811,7 @@ parseBtn.onclick = async () => {
     } else log('加密：无');
 
     rangeEl.value = `0-${Math.min(4, parsed.segs.length-1)}`;
-dlMp4.disabled = !hasMux;
+    dlMp4.disabled = !hasMux;
   }catch(e){
     log('❌ 解析失败：' + e.message);
   }
@@ -609,7 +821,7 @@ function readRange(){
   const m = rangeEl.value.trim().match(/^(\d+)\s*-\s*(\d+)$/);
   if(!m) throw new Error('区间格式 0-4');
   let s = parseInt(m[1],10), e = parseInt(m[2],10);
-  s = Math.max(0, Math.min(s, state.segs.length-1));
+s = Math.max(0, Math.min(s, state.segs.length-1));
   e = Math.max(s, Math.min(e, state.segs.length-1));
   return { s, e };
 }
@@ -624,18 +836,27 @@ dlMp4.onclick = async () => {
   try{
     const { s, e } = readRange();
 
-    const list = [];
-    if(ckParam.checked){
-      const p = await findParamSegment();
-      if(p >= 0 && p < s){ list.push(p); log(`📎 前置参数集分片 #${p}`); }
+    // 1) 抽取参数集（只取 NAL，不带该片内容）
+    let param = null;
+    if(ckInject.checked){
+      param = await loadParamNals();
+      if(!param){
+        log('⚠️ 没找到 SPS/PPS，直接导出（起点可能解不出画面）');
+      } else if(state.paramIdx >= s && state.paramIdx <= e){
+        log(`ℹ️ 参数集分片 #${state.paramIdx} 本身就在区间内，无需额外注入`);
+        param = null;
+      }
     }
+
+    // 2) 导出清单 = 只含选中分片
+    const list = [];
     for(let i=s;i<=e;i++) list.push(i);
 
-    // 无缝重排
+    // 3) 无缝时间轴
     let timeline;
     if(ckSeamless.checked){
       timeline = await buildTimeline(list);
-      log('🧩 无缝重排时间轴：');
+      log('🧩 无缝重排：');
       for(const p of timeline.plan){
         log(`   #${p.idx}: ${p.from.toFixed(3)}s → ${p.to.toFixed(3)}s`);
 }
@@ -644,8 +865,8 @@ dlMp4.onclick = async () => {
       const first = await metaOf(list[0]);
       const cands = [first.vDts, first.vPts, first.aPts].filter(v => v !== null && v !== undefined);
       const base = cands.length ? Math.min(...cands) : 0;
-      timeline = { plan: list.map(i => ({ idx:i, base, from:null, to:null })), total: null };
-      log(`🕒 单基准平移 ${(base/90000).toFixed(3)}s（可能保留空洞）`);
+      timeline = { plan: list.map(i => ({ idx:i, base })), total: null };
+      log(`🕒 单基准平移 ${(base/90000).toFixed(3)}s`);
     }
 
     const tf = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false });
@@ -660,8 +881,17 @@ dlMp4.onclick = async () => {
 
     for(let k=0;k<timeline.plan.length;k++){
       const p = timeline.plan[k];
-      log(`📥 转封装 ${k+1}/${timeline.plan.length}  #${p.idx}`);
-let data = await loadSeg(p.idx);
+      log(`📥 处理 ${k+1}/${timeline.plan.length}  #${p.idx}`);
+
+      let data = await loadSeg(p.idx);
+const m = state.metas.get(p.idx) || await metaOf(p.idx);
+
+      // 只对第一片注入 SPS/PPS
+      if(param && k === 0){
+        data = injectParamNals(data, m, param.sps, param.pps);
+        log(`   ↳ 已注入 SPS/PPS 到关键帧前`);
+      }
+
       data = rewriteTimestamps(data, p.base);
       tf.push(data);
       await sleep(0);
