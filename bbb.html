@@ -1028,8 +1028,15 @@ B) saver   : StreamSaver.js 流式交付给浏览器下载管理器（需页面�
   const memChunks = [];
   let initSegment = null;
 
-  // A) 原生 picker：必须在点击手势栈内最先打开，避免手势校验失败
-  if(window.isSecureContext && typeof window.showSaveFilePicker === 'function'){
+  // A) 原生 picker：必须在点击手势栈内最先打开，避免手势校验失败。
+  // 注意：部分套壳浏览器（如华为浏览器）只挂了 showSaveFilePicker 方法桩，
+  // 并没有真正的 FileSystemWritableFileStream，调用后直接抛 AbortError。
+  // 因此除方法存在外，再要求 FileSystemWritableFileStream 构造器存在，才算真正支持。
+  const fsaSupported = window.isSecureContext
+    && typeof window.showSaveFilePicker === 'function'
+    && typeof window.FileSystemWritableFileStream !== 'undefined';
+
+  if(fsaSupported){
     try{
       const handle = await window.showSaveFilePicker({
         suggestedName: `video_${s}-${e}.mp4`,
@@ -1039,19 +1046,20 @@ B) saver   : StreamSaver.js 流式交付给浏览器下载管理器（需页面�
       channel = 'picker';
       log('✅ 通路 A：原生文件系统写盘（边下边写磁盘，内存不保留全量）');
     }catch(err){
+      // 不论 AbortError 还是其他拒绝，都不直接终止任务：
+// 可能是套壳浏览器的桩实现误抛，也可能是用户取消；统一向后降级到 B/C。
       if(err && err.name === 'AbortError'){
-        log('ℹ️ 已取消保存，任务终止');
-        state.busy = false; dlMp4.disabled = false;
-        return;
+        log('ℹ️ 原生保存框未成功打开（可能被取消或环境不支持），降级后续通道');
+      } else {
+        log('⚠️ 原生 picker 不可用：' + err.message);
       }
-      log('⚠️ 原生 picker 不可用：' + err.message);
     }
   } else {
-    log('⚠️ 当前环境不支持 FileSystem 写盘 API（需 HTTPS/localhost + Chrome/Edge）');
+    log('⚠️ 当前环境不支持 FileSystem 写盘 API（需 HTTPS/localhost + Chrome/Edge 内核），降级后续通道');
   }
 
   // B) StreamSaver：若页面已加载 window.StreamSaver，则走它的流式下载
-if(channel === 'blob' && typeof window.StreamSaver !== 'undefined'){
+  if(channel === 'blob' && typeof window.StreamSaver !== 'undefined'){
     try{
       const ws = StreamSaver.createWriteStream(`video_${s}-${e}.mp4`);
       saverWriter = ws.getWriter();
@@ -1075,7 +1083,7 @@ if(channel === 'blob' && typeof window.StreamSaver !== 'undefined'){
       if(!param){
         log('⚠️ 没找到 SPS/PPS，直接导出（起点可能解不出画面）');
       } else if(state.paramIdx >= s && state.paramIdx <= e){
-        log('ℹ️ 参数集分片 #' + state.paramIdx + ' 本身就在区间内，无需额外注入');
+log('ℹ️ 参数集分片 #' + state.paramIdx + ' 本身就在区间内，无需额外注入');
         param = null;
       }
     }
@@ -1086,7 +1094,8 @@ if(channel === 'blob' && typeof window.StreamSaver !== 'undefined'){
 
     tf = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false });
     if(typeof tf.setBaseMediaDecodeTime === 'function') tf.setBaseMediaDecodeTime(0);
-const chain = { p: Promise.resolve() };
+
+    const chain = { p: Promise.resolve() };
     const pushOut = (buf) => {
       if(channel === 'picker'){
         chain.p = chain.p.then(() => fsWritable.write(buf));
@@ -1108,7 +1117,7 @@ const chain = { p: Promise.resolve() };
     const totalSegs = list.length;
     let downloadedBytes = 0;
     let cursor = 0;
-    const plan = [];
+const plan = [];
 
     for(let k=0;k<totalSegs;k++){
       const idx = list[k];
@@ -1118,7 +1127,7 @@ const chain = { p: Promise.resolve() };
       await yieldPaint();
 
       let data = await loadSeg(idx);
-downloadedBytes += data.byteLength;
+      downloadedBytes += data.byteLength;
       const m = state.metas.get(idx) || await metaOf(idx);
 
       // 边下载边算本片时间轴基准
@@ -1136,8 +1145,7 @@ downloadedBytes += data.byteLength;
 
       data = rewriteTimestamps(data, base);
       tf.push(data);
-
-      setBar(15 + Math.round(((k+1) / totalSegs) * 65));
+setBar(15 + Math.round(((k+1) / totalSegs) * 65));
       progressTextEl.textContent = `已完成 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
       await yieldPaint();
     }
@@ -1145,7 +1153,7 @@ downloadedBytes += data.byteLength;
     log('🧩 无缝重排：');
     for(const p of plan){
       log('   #' + p.idx + ': ' + p.from.toFixed(3) + 's → ' + p.to.toFixed(3) + 's');
-}
+    }
     log('   预计总长 ' + cursor.toFixed(2) + 's');
     setBar(85);
     tf.flush();
@@ -1166,14 +1174,14 @@ downloadedBytes += data.byteLength;
       setBar(90);
       const trackDur = collectTrackDurations(memChunks);
       let sampleSec = 0;
-      for(const [, d] of trackDur) sampleSec = Math.max(sampleSec, d.duration / 90000);
+for(const [, d] of trackDur) sampleSec = Math.max(sampleSec, d.duration / 90000);
       log('📏 样本统计最长轨道：' + sampleSec.toFixed(2) + 's');
 
       let outInit = initSegment, patched = false;
       if(ckFixDur.checked){
         const res = patchMp4Duration(initSegment, trackDur);
         if(res.ok){ outInit = res.buf; patched = true; log('✅ 回写时长 ' + res.seconds.toFixed(2) + 's'); }
-else log('⚠️ 回写失败：' + res.reason);
+        else log('⚠️ 回写失败：' + res.reason);
       }
 
       const parts = [outInit, ...memChunks];
