@@ -218,13 +218,18 @@ function setResult(msg){
   resultEl.textContent = msg;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-/* 强制浏览器重绘两帧，保证进度条/文字在等待网络前就刷新到界面 */
-const repaint = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+/* 让出主线程并强制刷新布局：用宏任务 + 读取偏移量触发重绘，
+   避免 rAF 在后台 WebView/手机端被节流，导致进度攒到最后才显示。 */
+async function yieldPaint(){
+  await new Promise(r => setTimeout(r, 5));
+  void barEl.offsetWidth;
+  void progressTextEl.offsetHeight;
+}
 
 function normalizeUrl(raw){
   let u = (raw||'').trim();
   if(!u) return '';
-if(/^https?:\/\//i.test(u)) return u;
+  if(/^https?:\/\//i.test(u)) return u;
   if(u.startsWith('//')) return location.protocol + u;
   return 'https://' + u;
 }
@@ -249,7 +254,7 @@ function downloadBlob(blob, name){
 }
 async function fetchBytes(url){
   const r = await fetch(url, {cache:'no-store'});
-  if(!r.ok) throw new Error('HTTP ' + r.status);
+if(!r.ok) throw new Error('HTTP ' + r.status);
   return new Uint8Array(await r.arrayBuffer());
 }
 
@@ -271,13 +276,13 @@ function eachBox(buf, start, end, cb){
     else if(size === 0){ size = end - off; }
     if(size < hdr || off + size > end) break;
     cb({ type, start: off, body: off + hdr, end: off + size });
-    off += size;
+off += size;
   }
 }
 
 /* ===================== PTS ===================== */
 function readPts(b){
-return ((b[0]>>1)&0x07)*1073741824 + b[1]*4194304 + (b[2]>>1)*32768 + b[3]*128 + (b[4]>>1);
+  return ((b[0]>>1)&0x07)*1073741824 + b[1]*4194304 + (b[2]>>1)*32768 + b[3]*128 + (b[4]>>1);
 }
 function writePts(buf, pos, pts){
   const prefix = buf[pos] & 0xF0;
@@ -303,9 +308,9 @@ function rewriteTimestamps(buf, base){
         const q = off + 6;
         const pb = out[q]*33554432 + out[q+1]*131072 + out[q+2]*512 + out[q+3]*2 + ((out[q+4]>>7)&1);
         const ext = ((out[q+4]&0x01)<<8) | out[q+5];
-        const nb = norm33(pb - bn);
+const nb = norm33(pb - bn);
         out[q]   = (nb>>25)&0xFF;
-out[q+1] = (nb>>17)&0xFF;
+        out[q+1] = (nb>>17)&0xFF;
         out[q+2] = (nb>>9)&0xFF;
         out[q+3] = (nb>>1)&0xFF;
         out[q+4] = ((nb&0x01)<<7) | 0x7E | ((ext>>8)&0x01);
@@ -337,8 +342,9 @@ out[q+1] = (nb>>17)&0xFF;
 function findSync(buf){
   const lim = Math.min(buf.length - PKT, PKT*3);
   for(let i=0;i<lim;i++) if(buf[i]===0x47 && buf[i+PKT]===0x47) return i;
-  return -1;
+return -1;
 }
+
 function analyzeTs(buf){
   const m = { validTS:false, pmtPid:-1, videoPid:-1, audioPid:-1,
               vPts:null, vDts:null, aPts:null,
@@ -368,8 +374,8 @@ function analyzeTs(buf){
       if(s[0] !== 0x00) continue;
       const secLen = ((s[1]&0x0f)<<8) | s[2];
       const end = 3 + secLen - 4;
-      for(let i=8;i+4<=end;i+=4){
-const prog = (s[i]<<8)|s[i+1];
+for(let i=8;i+4<=end;i+=4){
+        const prog = (s[i]<<8)|s[i+1];
         if(prog === 0) continue;
         m.pmtPid = ((s[i+2]&0x1f)<<8) | s[i+3];
         break;
@@ -1055,8 +1061,8 @@ tf.on('data', seg => {
       const p = timeline.plan[k];
       const pct = 15 + Math.round((k / totalSegs) * 65);
       setBar(pct);
-      progressTextEl.textContent = `下载/处理中 ${k+1}/${totalSegs} 片 · 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
-      await repaint();
+      progressTextEl.textContent = `正在下载 #${p.idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
+      await yieldPaint();
 
       let data = await loadSeg(p.idx);
       downloadedBytes += data.byteLength;
@@ -1072,8 +1078,8 @@ tf.on('data', seg => {
 
       // 每片处理完立刻刷新一次界面，避免攒到最后才显示进度
       setBar(15 + Math.round(((k+1) / totalSegs) * 65));
-progressTextEl.textContent = `下载/处理中 ${k+1}/${totalSegs} 片 · 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
-      await repaint();
+progressTextEl.textContent = `已完成 #${p.idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
+      await yieldPaint();
     }
     setBar(85);
     tf.flush();
