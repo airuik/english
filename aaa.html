@@ -1027,60 +1027,59 @@ param = null;
     const list = [];
     for(let i=s;i<=e;i++) list.push(i);
 
-    setBar(12);
-    let timeline;
-    if(ckSeamless.checked){
-      timeline = await buildTimeline(list);
-      log('🧩 无缝重排：');
-      for(const p of timeline.plan){
-        log('   #' + p.idx + ': ' + p.from.toFixed(3) + 's → ' + p.to.toFixed(3) + 's');
-      }
-      log('   预计总长 ' + timeline.total.toFixed(2) + 's');
-    } else {
-      const first = await metaOf(list[0]);
-      const cands = [first.vDts, first.vPts, first.aPts].filter(v => v !== null && v !== undefined);
-      const base = cands.length ? Math.min(...cands) : 0;
-      timeline = { plan: list.map(i => ({ idx:i, base })), total: null };
-      log('🕒 单基准平移 ' + (base/90000).toFixed(3) + 's');
-    }
-
     const tf = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false });
     if(typeof tf.setBaseMediaDecodeTime === 'function') tf.setBaseMediaDecodeTime(0);
 
     let initSegment = null;
     const mediaChunks = [];
-tf.on('data', seg => {
+    tf.on('data', seg => {
       if(!initSegment && seg.initSegment && seg.initSegment.byteLength) initSegment = seg.initSegment;
       if(seg.data && seg.data.byteLength) mediaChunks.push(seg.data);
     });
 
-    const totalSegs = timeline.plan.length;
+    const totalSegs = list.length;
     let downloadedBytes = 0;
+    let cursor = 0;
+    const plan = [];
 
     for(let k=0;k<totalSegs;k++){
-      const p = timeline.plan[k];
+      const idx = list[k];
       const pct = 15 + Math.round((k / totalSegs) * 65);
       setBar(pct);
-      progressTextEl.textContent = `正在下载 #${p.idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
+      progressTextEl.textContent = `正在下载 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
       await yieldPaint();
 
-      let data = await loadSeg(p.idx);
+      let data = await loadSeg(idx);
       downloadedBytes += data.byteLength;
-      const m = state.metas.get(p.idx) || await metaOf(p.idx);
+const m = state.metas.get(idx) || await metaOf(idx);
+
+      // 边下载边算本片时间轴基准，不再提前批量预下载
+      const cands = [m.vDts, m.vPts, m.aPts].filter(v => v !== null && v !== undefined);
+      const minT = cands.length ? Math.min(...cands) : 0;
+      const segDur = state.segs[idx].dur || 5;
+      const base = minT - Math.round(cursor * 90000);
+      plan.push({ idx, base, from: minT / 90000, to: cursor, dur: segDur });
+      cursor += segDur;
 
       if(param && k === 0){
         data = injectParamNals(data, m, param.sps, param.pps);
         log('   ↳ 已注入 SPS/PPS 到关键帧前');
       }
 
-      data = rewriteTimestamps(data, p.base);
+      data = rewriteTimestamps(data, base);
       tf.push(data);
 
-      // 每片处理完立刻刷新一次界面，避免攒到最后才显示进度
+      // 每片处理完立刻刷新一次界面
       setBar(15 + Math.round(((k+1) / totalSegs) * 65));
-progressTextEl.textContent = `已完成 #${p.idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
+      progressTextEl.textContent = `已完成 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
       await yieldPaint();
     }
+
+    log('🧩 无缝重排：');
+    for(const p of plan){
+      log('   #' + p.idx + ': ' + p.from.toFixed(3) + 's → ' + p.to.toFixed(3) + 's');
+}
+    log('   预计总长 ' + cursor.toFixed(2) + 's');
     setBar(85);
     tf.flush();
 
