@@ -202,7 +202,7 @@ const keyInfoDom = $('keyInfo'), barEl = $('bar');
 const PKT = 188, MOD33 = 8589934592;
 let state = {
   segs: [], key: { method:'NONE', uri:'', iv:null },
-  cache: new Map(), metas: new Map(), cryptoKey: null,
+  metas: new Map(), cryptoKey: null,
   paramIdx: -1, paramNals: null, busy: false
 };
 
@@ -227,7 +227,7 @@ async function yieldPaint(){
 }
 
 function normalizeUrl(raw){
-  let u = (raw||'').trim();
+let u = (raw||'').trim();
   if(!u) return '';
   if(/^https?:\/\//i.test(u)) return u;
   if(u.startsWith('//')) return location.protocol + u;
@@ -254,8 +254,8 @@ function downloadBlob(blob, name){
 }
 async function fetchBytes(url){
   const r = await fetch(url, {cache:'no-store'});
-if(!r.ok) throw new Error('HTTP ' + r.status);
-  return new Uint8Array(await r.arrayBuffer());
+  if(!r.ok) throw new Error('HTTP ' + r.status);
+return new Uint8Array(await r.arrayBuffer());
 }
 
 /* ===================== 二进制 ===================== */
@@ -276,7 +276,7 @@ function eachBox(buf, start, end, cb){
     else if(size === 0){ size = end - off; }
     if(size < hdr || off + size > end) break;
     cb({ type, start: off, body: off + hdr, end: off + size });
-off += size;
+    off += size;
   }
 }
 
@@ -308,9 +308,9 @@ function rewriteTimestamps(buf, base){
         const q = off + 6;
         const pb = out[q]*33554432 + out[q+1]*131072 + out[q+2]*512 + out[q+3]*2 + ((out[q+4]>>7)&1);
         const ext = ((out[q+4]&0x01)<<8) | out[q+5];
-const nb = norm33(pb - bn);
+        const nb = norm33(pb - bn);
         out[q]   = (nb>>25)&0xFF;
-        out[q+1] = (nb>>17)&0xFF;
+out[q+1] = (nb>>17)&0xFF;
         out[q+2] = (nb>>9)&0xFF;
         out[q+3] = (nb>>1)&0xFF;
         out[q+4] = ((nb&0x01)<<7) | 0x7E | ((ext>>8)&0x01);
@@ -342,9 +342,8 @@ const nb = norm33(pb - bn);
 function findSync(buf){
   const lim = Math.min(buf.length - PKT, PKT*3);
   for(let i=0;i<lim;i++) if(buf[i]===0x47 && buf[i+PKT]===0x47) return i;
-return -1;
+  return -1;
 }
-
 function analyzeTs(buf){
   const m = { validTS:false, pmtPid:-1, videoPid:-1, audioPid:-1,
               vPts:null, vDts:null, aPts:null,
@@ -374,8 +373,8 @@ function analyzeTs(buf){
       if(s[0] !== 0x00) continue;
       const secLen = ((s[1]&0x0f)<<8) | s[2];
       const end = 3 + secLen - 4;
-for(let i=8;i+4<=end;i+=4){
-        const prog = (s[i]<<8)|s[i+1];
+      for(let i=8;i+4<=end;i+=4){
+const prog = (s[i]<<8)|s[i+1];
         if(prog === 0) continue;
         m.pmtPid = ((s[i+2]&0x1f)<<8) | s[i+3];
         break;
@@ -718,7 +717,6 @@ async function ensureKey(){
 }
 
 async function loadSeg(idx){
-  if(state.cache.has(idx)) return state.cache.get(idx);
   const frag = state.segs[idx];
   if(!frag) throw new Error('分片越界：' + idx);
   const enc = await fetchBytes(frag.url);
@@ -730,7 +728,6 @@ const ck = await ensureKey();
     data = new Uint8Array(await crypto.subtle.decrypt({name:'AES-CBC', iv}, ck, enc));
     if(data[0] !== 0x47) throw new Error('#' + idx + ' 解密后非 TS');
   }
-  state.cache.set(idx, data);
   return data;
 }
 
@@ -752,7 +749,6 @@ async function loadParamNals(){
       if(nals){
         state.paramIdx = i;
         state.paramNals = nals;
-        state.cache.delete(i);
         log('📌 从 #' + i + ' 提取 SPS(' + nals.sps.length + 'B) + PPS(' + nals.pps.length + 'B)，该片画面不进入输出');
         return nals;
       }
@@ -763,7 +759,7 @@ async function loadParamNals(){
 
 /* ===================== 无缝时间轴 ===================== */
 async function buildTimeline(list){
-  const plan = [];
+const plan = [];
   let cursor = 0;
   for(const idx of list){
     const m = await metaOf(idx);
@@ -791,8 +787,8 @@ function collectTrackDurations(mediaChunks){
       const truns = [];
       eachBox(chunk, traf.body, traf.end, b => {
         if(b.type === 'tfhd'){
-const flags = u24(chunk, b.body + 1);
-          let p = b.body + 4;
+          const flags = u24(chunk, b.body + 1);
+let p = b.body + 4;
           trackId = u32(chunk, p); p += 4;
           if(flags & 0x01) p += 8;
           if(flags & 0x02) p += 4;
@@ -824,7 +820,7 @@ const flags = u24(chunk, b.body + 1);
 
 /* ===================== 回写 mp4 时长 ===================== */
 function patchMp4Duration(initSegment, trackDurations){
-  const buf = new Uint8Array(initSegment);
+const buf = new Uint8Array(initSegment);
   let moov = null;
   eachBox(buf, 0, buf.length, b => { if(b.type === 'moov') moov = b; });
   if(!moov) return { buf, ok:false, reason:'没有 moov' };
@@ -850,11 +846,10 @@ function patchMp4Duration(initSegment, trackDurations){
       });
       tracks.push({ trak: b, trackId, timescale });
     }
-});
+  });
 
   if(!tracks.length) return { buf, ok:false, reason:'没有 trak' };
-
-  let maxSec = 0;
+let maxSec = 0;
   const perTrack = new Map();
   for(const tr of tracks){
     const d = trackDurations.get(tr.trackId);
@@ -885,8 +880,8 @@ function patchMp4Duration(initSegment, trackDurations){
   }
 
   const movieTicks = Math.round(maxSec * movieTs);
-eachBox(buf, moov.body, moov.end, b => {
-    if(b.type === 'mvhd'){
+  eachBox(buf, moov.body, moov.end, b => {
+if(b.type === 'mvhd'){
       if(buf[b.body] === 1) w64(buf, b.body + 24, movieTicks);
       else w32(buf, b.body + 16, movieTicks);
     } else if(b.type === 'mvex'){
@@ -918,11 +913,11 @@ function probeDuration(blob){
 
 /* ===================== 交互 ===================== */
 parseBtn.onclick = async () => {
-const url = normalizeUrl(m3u8El.value);
-  if(!url) return alert('请先填入 m3u8 地址');
+  const url = normalizeUrl(m3u8El.value);
+if(!url) return alert('请先填入 m3u8 地址');
   m3u8El.value = url;
 
-  state.cache.clear(); state.metas.clear(); state.cryptoKey = null;
+  state.metas.clear(); state.cryptoKey = null;
   state.paramIdx = -1; state.paramNals = null;
   dlMp4.disabled = true;
   startSnEl.disabled = true;
@@ -949,8 +944,8 @@ const url = normalizeUrl(m3u8El.value);
       info += '\n加密方式：AES-128';
       info += '\n密钥地址（全局复用）：' + (parsed.key.uri || '缺失');
       info += '\nIV（全局复用）：' + (parsed.key.iv ? '0x' + bytesToHex(parsed.key.iv) : '清单未声明，按 SN 生成');
-} else {
-      info += '\n加密方式：无（明文分片）';
+    } else {
+info += '\n加密方式：无（明文分片）';
     }
     info += '\n清单总时长：' + (totalDur/60).toFixed(2) + ' 分钟';
     info += '\n转封装能力：' + (hasMux ? 'mux.js 已就绪' : 'mux.js 未加载');
@@ -1008,6 +1003,12 @@ dlMp4.onclick = async () => {
   setBar(0);
   progressTextEl.textContent = '';
 
+  let writable = null;
+  let writeChain = Promise.resolve();
+  let useStream = false;
+  const memChunks = [];
+  let initSegment = null;
+
   try{
     const { s, e } = readRange();
 
@@ -1016,10 +1017,10 @@ dlMp4.onclick = async () => {
       setBar(3);
       param = await loadParamNals();
       if(!param){
-        log('⚠️ 没找到 SPS/PPS，直接导出（起点可能解不出画面）');
+log('⚠️ 没找到 SPS/PPS，直接导出（起点可能解不出画面）');
       } else if(state.paramIdx >= s && state.paramIdx <= e){
         log('ℹ️ 参数集分片 #' + state.paramIdx + ' 本身就在区间内，无需额外注入');
-param = null;
+        param = null;
       }
     }
     setBar(8);
@@ -1027,14 +1028,41 @@ param = null;
     const list = [];
     for(let i=s;i<=e;i++) list.push(i);
 
+    // 判断流式写盘能力：安全上下文 + showSaveFilePicker（Chrome/Edge）
+    const streamSupported = window.isSecureContext && typeof window.showSaveFilePicker === 'function';
+    if(streamSupported){
+      try{
+        const handle = await window.showSaveFilePicker({
+          suggestedName: `video_${s}-${e}.mp4`,
+          types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }]
+        });
+        writable = await handle.createWritable();
+        useStream = true;
+        log('✅ 流式写盘模式：分片转封装后逐条追加写入磁盘，内存不保留全量');
+      }catch(err){
+        if(err && err.name === 'AbortError') throw new Error('已取消保存');
+        log('⚠️ 流式写盘不可用，降级内存模式：' + err.message);
+      }
+    } else {
+      log('⚠️ 当前环境不支持 FileSystem 写盘（需 HTTPS/localhost + Chrome/Edge），降级内存模式');
+}
+
     const tf = new muxjs.mp4.Transmuxer({ remux: true, alignGopsAtEnd: false });
     if(typeof tf.setBaseMediaDecodeTime === 'function') tf.setBaseMediaDecodeTime(0);
 
-    let initSegment = null;
-    const mediaChunks = [];
     tf.on('data', seg => {
-      if(!initSegment && seg.initSegment && seg.initSegment.byteLength) initSegment = seg.initSegment;
-      if(seg.data && seg.data.byteLength) mediaChunks.push(seg.data);
+      if(!initSegment && seg.initSegment && seg.initSegment.byteLength){
+        initSegment = seg.initSegment;
+        if(useStream) writeChain = writeChain.then(() => writable.write(initSegment));
+      }
+      if(seg.data && seg.data.byteLength){
+        if(useStream){
+          const buf = seg.data;
+          writeChain = writeChain.then(() => writable.write(buf));
+        } else {
+          memChunks.push(seg.data);
+        }
+      }
     });
 
     const totalSegs = list.length;
@@ -1047,13 +1075,13 @@ param = null;
       const pct = 15 + Math.round((k / totalSegs) * 65);
       setBar(pct);
       progressTextEl.textContent = `正在下载 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
-      await yieldPaint();
+await yieldPaint();
 
       let data = await loadSeg(idx);
       downloadedBytes += data.byteLength;
-const m = state.metas.get(idx) || await metaOf(idx);
+      const m = state.metas.get(idx) || await metaOf(idx);
 
-      // 边下载边算本片时间轴基准，不再提前批量预下载
+      // 边下载边算本片时间轴基准
       const cands = [m.vDts, m.vPts, m.aPts].filter(v => v !== null && v !== undefined);
       const minT = cands.length ? Math.min(...cands) : 0;
       const segDur = state.segs[idx].dur || 5;
@@ -1069,7 +1097,6 @@ const m = state.metas.get(idx) || await metaOf(idx);
       data = rewriteTimestamps(data, base);
       tf.push(data);
 
-      // 每片处理完立刻刷新一次界面
       setBar(15 + Math.round(((k+1) / totalSegs) * 65));
       progressTextEl.textContent = `已完成 #${idx}（${k+1}/${totalSegs}）· 已下载 ${(downloadedBytes/1048576).toFixed(2)} MB`;
       await yieldPaint();
@@ -1084,44 +1111,55 @@ const m = state.metas.get(idx) || await metaOf(idx);
     tf.flush();
 
     if(!initSegment) throw new Error('没有 initSegment');
-    if(!mediaChunks.length) throw new Error('没有媒体数据');
 
-    setBar(90);
-    const trackDur = collectTrackDurations(mediaChunks);
-    let sampleSec = 0;
-    for(const [, d] of trackDur) sampleSec = Math.max(sampleSec, d.duration / 90000);
-    log('📏 样本统计最长轨道：' + sampleSec.toFixed(2) + 's');
+    if(useStream){
+      // 等所有写盘任务落盘后再关闭文件
+      await writeChain;
+      await writable.close();
+      writable = null;
+      setBar(100);
+      setResult(`✅ 流式导出完成 · 分片 ${s}~${e} · 已写入磁盘`);
+      log('✅ 流式写盘完成，文件已保存');
+    } else {
+      if(!memChunks.length) throw new Error('没有媒体数据');
+      setBar(90);
+      const trackDur = collectTrackDurations(memChunks);
+      let sampleSec = 0;
+      for(const [, d] of trackDur) sampleSec = Math.max(sampleSec, d.duration / 90000);
+      log('📏 样本统计最长轨道：' + sampleSec.toFixed(2) + 's');
 
-    let outInit = initSegment, patched = false;
-    if(ckFixDur.checked){
-      const res = patchMp4Duration(initSegment, trackDur);
-      if(res.ok){ outInit = res.buf; patched = true; log('✅ 回写时长 ' + res.seconds.toFixed(2) + 's'); }
-      else log('⚠️ 回写失败：' + res.reason);
+      let outInit = initSegment, patched = false;
+      if(ckFixDur.checked){
+        const res = patchMp4Duration(initSegment, trackDur);
+        if(res.ok){ outInit = res.buf; patched = true; log('✅ 回写时长 ' + res.seconds.toFixed(2) + 's'); }
+        else log('⚠️ 回写失败：' + res.reason);
+      }
+
+      const parts = [outInit, ...memChunks];
+const size = parts.reduce((a,c)=>a+c.byteLength, 0);
+      const blob = new Blob(parts, {type:'video/mp4'});
+
+      setBar(96);
+      const realDur = await probeDuration(blob);
+      downloadBlob(blob, 'video_' + (patched?'fix':'raw') + '_' + s + '-' + e + '.mp4');
+
+      const fmt = x => isNaN(x) ? '未知' : (Math.floor(x/60) + '分' + (x%60).toFixed(1) + '秒');
+      setResult(`✅ 导出完成 · 分片 ${s}~${e} · ${(size/1048576).toFixed(2)} MB · 播放器时长 ${fmt(realDur)}`);
+      log('✅ 浏览器读回时长：' + fmt(realDur));
+      setBar(100);
     }
-
-    const parts = [outInit, ...mediaChunks];
-    const size = parts.reduce((a,c)=>a+c.byteLength, 0);
-    const blob = new Blob(parts, {type:'video/mp4'});
-
-    setBar(96);
-    const realDur = await probeDuration(blob);
-    downloadBlob(blob, 'video_' + (patched?'fix':'raw') + '_' + s + '-' + e + '.mp4');
-
-    const fmt = x => isNaN(x) ? '未知' : (Math.floor(x/60) + '分' + (x%60).toFixed(1) + '秒');
-    const msg = '✅ 导出完成 · 分片 ' + s + '~' + e + ' · ' + (size/1048576).toFixed(2) + ' MB · 播放器时长 ' + fmt(realDur);
-    setResult(msg);
-    log('✅ 浏览器读回时长：' + fmt(realDur));
-    setBar(100);
 
     if(typeof tf.dispose === 'function') tf.dispose();
   }catch(err){
     setResult('');
     log('❌ 导出失败：' + err.message);
     setBar(0);
+    if(writable){ try{ await writable.abort(); }catch(_){} }
   }finally{
     state.busy = false; dlMp4.disabled = false;
   }
 };
+
 
 (function(){
   const w = [];
